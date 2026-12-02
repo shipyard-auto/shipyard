@@ -112,7 +112,9 @@ func daemonFixture(t *testing.T) (wa.Paths, *stubSender) {
 	srvCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		(&wa.RPCServer{Outbox: ob, Tracker: wa.NewTracker("", 1, nil), Log: ob.Log}).Serve(srvCtx, ln)
+		membership := &wa.Membership{Archive: arch, Client: &stubGroups{}, Config: ob.Config,
+			Self: &wa.SelfEvents{Archive: arch, Log: ob.Log}, Log: ob.Log}
+		(&wa.RPCServer{Outbox: ob, Tracker: wa.NewTracker("", 1, nil), Log: ob.Log, Membership: membership}).Serve(srvCtx, ln)
 		close(done)
 	}()
 	t.Cleanup(func() { cancel(); <-done })

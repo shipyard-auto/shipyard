@@ -91,6 +91,10 @@ const (
 	EventWAMediaFailed      = "wa_media_failed"
 	EventWAGroupMember      = "wa_group_member"
 	EventWAGroupInfo        = "wa_group_info"
+	EventWAGroupInvite      = "wa_group_invite"
+	EventWAGroupJoin        = "wa_group_join"
+	EventWAGroupLeave       = "wa_group_leave"
+	EventWAGroupSelf        = "wa_group_self"
 
 	// Fairway events and webhooks.
 	EventEventPublished = "event_published"
@@ -146,6 +150,14 @@ const (
 	// KeyClientID names the authenticated API client of a signed fairway
 	// route.
 	KeyClientID = "client_id"
+	// KeyInvite identifies a WhatsApp group invite without revealing it
+	// (the code is a credential): a short prefix and a keyed hash.
+	KeyInvite = "invite"
+	// KeyState is the outcome of a stateful operation (e.g. a group join:
+	// joined, pending, already_member).
+	KeyState = "state"
+	// KeyCaller says who asked: cli (local socket) or api.
+	KeyCaller = "caller"
 
 	// Fairway events.
 	KeyEventTopic  = "event_topic"

@@ -55,6 +55,9 @@ shipyard-comms-whatsapp tools install           # wa_send / wa_chats / wa_histor
 shipyard-comms-whatsapp group info "Fisgou" [--refresh] [--json]   # member/admin counts (cached 10 min)
 shipyard-comms-whatsapp members track "Fisgou"  # join/leave/promote/demote events, hashed members
 shipyard-comms-whatsapp members list | untrack "Fisgou"
+shipyard-comms-whatsapp group preview <link>   # inspect an invite without joining
+shipyard-comms-whatsapp group join <link>      # join by invite (opt-in: config set allow-joins true)
+shipyard-comms-whatsapp group leave "Ofertas"  # leave; watch and member tracking stop
 ```
 
 `<chat>` accepts a JID, a chat name (case and accents ignored) or a phone

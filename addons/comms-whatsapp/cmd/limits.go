@@ -16,6 +16,9 @@ var limitKeys = map[string]string{
 	"per-chat":  "limit-per-chat",
 	"per-group": "limit-per-group",
 	"global":    "limit-global",
+	"joins":     "limit-joins",
+	// join-interval is a duration, not a rate.
+	"join-interval": "join-interval",
 }
 
 // blockerText explains each refusal code in plain words, with the fix.
@@ -25,6 +28,7 @@ var blockerText = map[string]string{
 	string(wa.CodeNotAllowed):     "not on the send allowlist — run 'allow <chat>'",
 	string(wa.CodeNoHistory):      "no conversation seen yet — send or receive one message there from the phone",
 	string(wa.CodeRateLimited):    "a rate limit is full — wait for the next slot",
+	string(wa.CodeJoinsDisabled):  "joining groups is off — run 'config set allow-joins true'",
 }
 
 func runLimits(ctx context.Context, e env, args []string) error {
@@ -41,11 +45,11 @@ func runLimits(ctx context.Context, e env, args []string) error {
 	switch {
 	case len(pos) >= 1 && pos[0] == "set":
 		if len(pos) != 3 {
-			return errors.New("usage: limits set <per-chat|per-group|global> <count>/<window>  (e.g. 20/h, 6/10m, 100/1d)")
+			return errors.New("usage: limits set <per-chat|per-group|global|joins> <count>/<window>  (e.g. 20/h, 6/10m, 3/1d) | limits set join-interval <duration>")
 		}
 		key, ok := limitKeys[pos[1]]
 		if !ok {
-			return fmt.Errorf("unknown limit %q: use per-chat, per-group or global", pos[1])
+			return fmt.Errorf("unknown limit %q: use per-chat, per-group, global, joins or join-interval", pos[1])
 		}
 		if err := cfg.Set(key, pos[2]); err != nil {
 			return err
@@ -53,11 +57,19 @@ func runLimits(ctx context.Context, e env, args []string) error {
 		if err := saveConfig(e, cfg); err != nil {
 			return err
 		}
+		if pos[1] == "join-interval" {
+			fmt.Fprintf(e.stdout, "Group joins are now spaced at least %s apart. Applies to the next join, no restart needed.\n", pos[2])
+			return nil
+		}
 		r, _ := wa.ParseRate(pos[2])
-		fmt.Fprintf(e.stdout, "%s limit is now %s. Applies to the next send, no restart needed.\n", pos[1], r.Human())
+		next := "send"
+		if pos[1] == "joins" {
+			next = "join"
+		}
+		fmt.Fprintf(e.stdout, "%s limit is now %s. Applies to the next %s, no restart needed.\n", pos[1], r.Human(), next)
 		return nil
 	case len(pos) == 1 && pos[0] == "reset":
-		cfg.Limits = wa.DefaultConfig().Limits
+		cfg.Limits, cfg.JoinInterval = wa.DefaultConfig().Limits, wa.DefaultConfig().JoinInterval
 		if err := saveConfig(e, cfg); err != nil {
 			return err
 		}
@@ -109,8 +121,19 @@ func printLimits(ctx context.Context, e env, cfg wa.Config, chat *archive.Chat, 
 	fmt.Fprintf(w, "  each contact   %-22s per-chat\n", rep.PerChat.Human)
 	fmt.Fprintf(w, "  each group     %-22s per-group  · %s\n", rep.PerGroup.Human, groups)
 	fmt.Fprintf(w, "  all chats      %-22s global     · %s\n", rep.Global.Human, usageLine(rep.Global))
+	joins := "joining groups is OFF (config set allow-joins true)"
+	if rep.AllowJoins {
+		joins = "joining groups is on"
+	}
+	fmt.Fprintln(w, "\nGroup join limits (requests that joined or wait for approval):")
+	fmt.Fprintf(w, "  joins          %-22s joins      · %s · %s\n", rep.Joins.Human, usageLine(rep.Joins), joins)
+	interval := "at least " + rep.JoinInterval + " between two requests"
+	if !rep.NextJoinAt.IsZero() {
+		interval += ", next " + retryText(time.Until(rep.NextJoinAt))
+	}
+	fmt.Fprintf(w, "  spacing        %s\n", interval)
 	if rep.Paused {
-		fmt.Fprintln(w, "\n  PAUSED: nothing is sent until 'resume'.")
+		fmt.Fprintln(w, "\n  PAUSED: nothing is sent, joined or left until 'resume'.")
 	}
 	if c := rep.Chat; c != nil {
 		kind := "contact"
@@ -130,9 +153,11 @@ func printLimits(ctx context.Context, e env, cfg wa.Config, chat *archive.Chat, 
 			}
 		}
 	}
-	fmt.Fprintf(w, "\nChange:   limits set <per-chat|per-group|global> <count>/<window>   e.g. 20/h, 6/10m, 100/1d\n")
-	fmt.Fprintf(w, "Defaults: %s per contact, %s per group, %s overall ('limits reset')\n",
-		mustHuman(wa.DefaultLimitPerChat), mustHuman(wa.DefaultLimitPerGroup), mustHuman(wa.DefaultLimitGlobal))
+	fmt.Fprintf(w, "\nChange:   limits set <per-chat|per-group|global|joins> <count>/<window>   e.g. 20/h, 6/10m, 3/1d\n")
+	fmt.Fprintf(w, "          limits set join-interval <duration>                          e.g. 10m, 1h\n")
+	fmt.Fprintf(w, "Defaults: %s per contact, %s per group, %s overall, %s joins %s apart ('limits reset')\n",
+		mustHuman(wa.DefaultLimitPerChat), mustHuman(wa.DefaultLimitPerGroup), mustHuman(wa.DefaultLimitGlobal),
+		mustHuman(wa.DefaultLimitJoins), wa.DefaultJoinInterval)
 	return nil
 }
 

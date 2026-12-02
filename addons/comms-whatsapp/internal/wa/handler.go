@@ -66,6 +66,9 @@ type Handler struct {
 	// Members records membership changes of tracked groups; nil ignores
 	// them.
 	Members *MemberEvents
+	// Self records changes of this account's own participation in groups
+	// (catalog and whatsapp.group.self); nil keeps the catalog only.
+	Self *SelfEvents
 }
 
 // Fatal errors passed to OnFatal.
@@ -84,6 +87,8 @@ func (h *Handler) Handle(ctx context.Context, evt any) {
 		h.onHistorySync(ctx, e)
 	case *events.GroupInfo:
 		h.onGroupInfo(ctx, e)
+	case *events.JoinedGroup:
+		h.onJoinedGroup(ctx, e)
 	case *events.Connected:
 		h.Tracker.SetState(StateConnected, "")
 		pn, _ := h.Dir.Own()
@@ -220,6 +225,84 @@ func (h *Handler) onGroupInfo(ctx context.Context, e *events.GroupInfo) {
 	if h.Members != nil {
 		h.Members.OnGroupInfo(ctx, e)
 	}
+	// The account itself joining (an approved request may arrive this way)
+	// or leaving: after member tracking, which records it as a member event
+	// before leaving stops tracking.
+	ts := e.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	for _, j := range e.Join {
+		if h.isOwn(j.ToNonAD()) {
+			via := ""
+			if e.JoinReason == "invite" || e.Notify == "invite" {
+				via = ViaInviteLink
+			} else if h.byOther(e.Sender, e.SenderPN) {
+				via = ViaAdded
+			}
+			name := ""
+			if e.Name != nil {
+				name = e.Name.Name
+			}
+			if name == "" {
+				name = h.Dir.GroupName(ctx, e.JID.ToNonAD())
+			}
+			h.selfJoined(ctx, chat, name, via, ts)
+			break
+		}
+	}
+	for _, j := range e.Leave {
+		if h.isOwn(j.ToNonAD()) {
+			h.selfLeft(ctx, chat, h.byOther(e.Sender, e.SenderPN), ts)
+			break
+		}
+	}
+}
+
+// onJoinedGroup handles the account being added to a group, joining by
+// link, or a pending request being approved: the group enters the catalog
+// right away instead of on its first message.
+func (h *Handler) onJoinedGroup(ctx context.Context, e *events.JoinedGroup) {
+	chat := e.JID.ToNonAD().String()
+	via := ""
+	switch {
+	case e.Reason == "invite" || e.Notify == "invite":
+		via = ViaInviteLink
+	case h.byOther(e.Sender, e.SenderPN):
+		via = ViaAdded
+	}
+	h.selfJoined(ctx, chat, e.GroupName.Name, via, time.Now())
+}
+
+func (h *Handler) selfJoined(ctx context.Context, chat, name, via string, at time.Time) {
+	if h.Self != nil {
+		h.Self.Joined(ctx, chat, name, via, at)
+		return
+	}
+	if _, err := h.Archive.MarkJoined(ctx, chat, name); err != nil {
+		h.archiveError(chat, err)
+	}
+}
+
+func (h *Handler) selfLeft(ctx context.Context, chat string, removed bool, at time.Time) {
+	if h.Self != nil {
+		_, _ = h.Self.Left(ctx, chat, removed, at)
+		return
+	}
+	if _, err := h.Archive.MarkLeft(ctx, chat, at); err != nil {
+		h.archiveError(chat, err)
+	}
+}
+
+// byOther reports whether a group change was made by someone other than
+// this account (an admin adding or removing it).
+func (h *Handler) byOther(sender, senderPN *types.JID) bool {
+	for _, j := range []*types.JID{sender, senderPN} {
+		if j != nil && !j.IsEmpty() {
+			return !h.isOwn(j.ToNonAD())
+		}
+	}
+	return false
 }
 
 // queueDownload schedules the attachment of an archived message and
@@ -478,9 +561,22 @@ func (h *Handler) RefreshCatalog(ctx context.Context) {
 	if err != nil {
 		h.archiveError("", fmt.Errorf("list groups: %w", err))
 	}
+	joined := make(map[string]bool, len(groups))
 	for jid, name := range groups {
+		joined[jid.ToNonAD().String()] = true
 		if err := h.Archive.UpsertChat(ctx, jid.ToNonAD().String(), name, archive.KindGroup); err == nil {
 			n++
+		}
+	}
+	// WhatsApp's list is authoritative: groups left while the daemon was
+	// off (or before it tracked participation) are flagged as left. Only
+	// the flag: watch and tracking stay, and no event is published.
+	if err == nil {
+		if left, err := h.Archive.ReconcileGroups(ctx, joined, time.Now()); err != nil {
+			h.archiveError("", fmt.Errorf("reconcile groups: %w", err))
+		} else if left > 0 {
+			h.Log.Info(yardlogs.EventWACatalogRefreshed, slog.String(yardlogs.KeyMessage, "groups no longer joined flagged as left"),
+				slog.Int(yardlogs.KeyCount, left))
 		}
 	}
 	if pn, _ := h.Dir.Own(); !pn.IsEmpty() {

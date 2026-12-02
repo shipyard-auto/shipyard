@@ -15,6 +15,12 @@ import (
 // paths are limited to ~104 bytes, which t.TempDir can exceed on macOS).
 func startRPC(t *testing.T, h *outboxHarness) string {
 	t.Helper()
+	return startRPCWith(t, &RPCServer{Outbox: h.ob, Tracker: NewTracker("", 42, nil), Log: h.ob.Log})
+}
+
+// startRPCWith serves srv on a socket in a short temp dir.
+func startRPCWith(t *testing.T, srv *RPCServer) string {
+	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "wa-rpc-")
 	if err != nil {
 		t.Fatal(err)
@@ -26,7 +32,6 @@ func startRPC(t *testing.T, h *outboxHarness) string {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := &RPCServer{Outbox: h.ob, Tracker: NewTracker("", 42, nil), Log: h.ob.Log}
 	done := make(chan struct{})
 	go func() { srv.Serve(ctx, ln); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })

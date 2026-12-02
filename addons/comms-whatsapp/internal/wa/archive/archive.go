@@ -56,6 +56,9 @@ type Chat struct {
 	// or not (no content is kept for unwatched chats — just this stamp).
 	// Zero means no conversation was ever observed.
 	LastActivity time.Time `json:"last_activity_at,omitzero"`
+	// LeftAt, for groups, is when this account left or was removed; zero
+	// while it participates (as far as the daemon has seen).
+	LeftAt time.Time `json:"left_at,omitzero"`
 }
 
 // Message is one archived message.
@@ -257,6 +260,21 @@ var migrations = []string{
 	);
 	CREATE INDEX group_events_chat_seq ON group_events(chat_jid, seq);
 	CREATE INDEX group_events_ts ON group_events(ts);`,
+
+	// v8: this account's own participation in groups. left_at is set when
+	// the account leaves or is removed (NULL = participating, as far as
+	// the catalog knows). joins records every join request that reached
+	// WhatsApp, for the join limit and pace.
+	`ALTER TABLE chats ADD COLUMN left_at INTEGER;
+	CREATE TABLE joins (
+		seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts        INTEGER NOT NULL,
+		chat_jid  TEXT NOT NULL,
+		state     TEXT NOT NULL CHECK (state IN ('joined','pending','failed')),
+		client    TEXT
+	);
+	CREATE INDEX joins_ts ON joins(ts);
+	CREATE INDEX joins_chat_ts ON joins(chat_jid, ts);`,
 }
 
 // Open opens (creating if needed) the archive at path with mode 0600 and
@@ -435,7 +453,7 @@ type ListFilter struct {
 
 const chatColumns = `c.jid, c.name, c.kind, c.watched, COALESCE(c.ttl_seconds, 0), c.updated_at,
 	(SELECT COUNT(*) FROM messages m WHERE m.chat_jid = c.jid),
-	c.send_allowed, COALESCE(c.last_activity_at, 0)`
+	c.send_allowed, COALESCE(c.last_activity_at, 0), COALESCE(c.left_at, 0)`
 
 // ListChats returns chats ordered by name. Search ignores case and
 // accents ("familia" finds "Família"); the catalog is small enough to
@@ -524,8 +542,8 @@ func (s *Store) queryChats(ctx context.Context, q string, args ...any) ([]Chat, 
 		var c Chat
 		var kind string
 		var watched, allowed int
-		var ttl, updated, activity int64
-		if err := rows.Scan(&c.JID, &c.Name, &kind, &watched, &ttl, &updated, &c.Messages, &allowed, &activity); err != nil {
+		var ttl, updated, activity, left int64
+		if err := rows.Scan(&c.JID, &c.Name, &kind, &watched, &ttl, &updated, &c.Messages, &allowed, &activity, &left); err != nil {
 			return nil, fmt.Errorf("archive: scan chat: %w", err)
 		}
 		c.Kind = ChatKind(kind)
@@ -533,6 +551,9 @@ func (s *Store) queryChats(ctx context.Context, q string, args ...any) ([]Chat, 
 		c.SendAllowed = allowed == 1
 		if activity > 0 {
 			c.LastActivity = time.Unix(activity, 0).UTC()
+		}
+		if left > 0 {
+			c.LeftAt = time.Unix(left, 0).UTC()
 		}
 		c.TTL = time.Duration(ttl) * time.Second
 		c.UpdatedAt = time.Unix(updated, 0).UTC()
@@ -684,6 +705,9 @@ func (s *Store) Prune(ctx context.Context, defaultTTL time.Duration) (int64, err
 	n, _ := res.RowsAffected()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sent WHERE ts < ?`, now.Add(-SentRetention).Unix()); err != nil {
 		return n, fmt.Errorf("archive: prune sent: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM joins WHERE ts < ?`, now.Add(-SentRetention).Unix()); err != nil {
+		return n, fmt.Errorf("archive: prune joins: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("archive: prune: %w", err)

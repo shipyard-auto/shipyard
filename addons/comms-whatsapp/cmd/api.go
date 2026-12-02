@@ -33,6 +33,9 @@ var apiEndpoints = []struct {
 	{"upload", wa.APIUploadPath, wa.SendScopeName, 60 * time.Second},
 	{"groups/info", wa.APIGroupInfoPath, wa.MembersScopeName, 30 * time.Second},
 	{"groups/events", wa.APIGroupEventsPath, wa.MembersScopeName, 30 * time.Second},
+	{"groups/invite", wa.APIGroupInvitePath, wa.JoinScopeName, 30 * time.Second},
+	{"groups/join", wa.APIGroupJoinPath, wa.JoinScopeName, 60 * time.Second},
+	{"groups/leave", wa.APIGroupLeavePath, wa.JoinScopeName, 60 * time.Second},
 }
 
 func runAPI(_ context.Context, e env, args []string) error {
@@ -181,8 +184,8 @@ func printAPISteps(e env, files []apiRouteFile, prefix string, restart bool) {
 		fmt.Fprintf(e.stdout, "%d. Restart the daemon so it starts listening (e.g. 'shipyard service restart <id>').\n", step)
 		step++
 	}
-	fmt.Fprintf(e.stdout, "%d. Register the routes in fairway (signed clients; scope %s to read, %s to send, %s for group membership):\n",
-		step, wa.ReadScopeName, wa.SendScopeName, wa.MembersScopeName)
+	fmt.Fprintf(e.stdout, "%d. Register the routes in fairway (signed clients; scope %s to read, %s to send, %s for group membership, %s to join and leave groups):\n",
+		step, wa.ReadScopeName, wa.SendScopeName, wa.MembersScopeName, wa.JoinScopeName)
 	for _, f := range files {
 		fmt.Fprintf(e.stdout, "     shipyard fairway route add --from-file %s\n", f.file)
 	}
@@ -198,6 +201,7 @@ func printAPISteps(e env, files []apiRouteFile, prefix string, restart bool) {
 	fmt.Fprintf(e.stdout, "     POST %s/limits    {\"chat\":\"<jid>\"}\n", strings.TrimSuffix(prefix, "/"))
 	fmt.Fprintf(e.stdout, "     POST %s/groups/info    {\"chat\":\"<group jid>\"}\n", strings.TrimSuffix(prefix, "/"))
 	fmt.Fprintf(e.stdout, "     POST %s/groups/events  {\"chat\":\"<group jid>\",\"since\":\"7d\"}  → then {\"after\":\"<next_cursor>\"}\n", strings.TrimSuffix(prefix, "/"))
+	fmt.Fprintf(e.stdout, "     POST %s/groups/invite  {\"invite\":\"https://chat.whatsapp.com/…\"}   (join, then leave {\"chat\":\"<group jid>\"})\n", strings.TrimSuffix(prefix, "/"))
 }
 
 func validPrefix(p string) error {
