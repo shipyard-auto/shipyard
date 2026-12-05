@@ -43,6 +43,13 @@ type Config struct {
 	// Off by default: posting into groups is the riskiest pattern, so it
 	// must be an explicit choice (e.g. publishing to your own groups).
 	AllowGroups bool `json:"allow_groups"`
+	// AllowJoins permits joining groups by invite link ('group join').
+	// Off by default: joining is visible to others and, done in bursts,
+	// is a pattern WhatsApp penalizes. Leaving is always allowed.
+	AllowJoins bool `json:"allow_joins"`
+	// JoinInterval is the minimum time between two join requests, on top
+	// of limits.joins, so joins never come in a burst.
+	JoinInterval string `json:"join_interval"`
 
 	// Inbound delivery: received messages of routed chats are POSTed to
 	// fairway as comms Message envelopes, so agents can react to them.
@@ -135,6 +142,8 @@ type SendLimits struct {
 	PerChat  string `json:"per_chat"`  // each contact (and the self chat)
 	PerGroup string `json:"per_group"` // each group
 	Global   string `json:"global"`    // all chats together
+	// Joins limits group join requests (joined or pending approval).
+	Joins string `json:"joins"`
 }
 
 // Default limits. Conservative for a personal number: a contact gets a
@@ -143,11 +152,19 @@ const (
 	DefaultLimitPerChat  = "6/10m"
 	DefaultLimitPerGroup = "20/1h"
 	DefaultLimitGlobal   = "60/1h"
+	DefaultLimitJoins    = "3/1d"
+	DefaultJoinInterval  = "10m"
+)
+
+// Bounds of join_interval.
+const (
+	MinJoinInterval = time.Minute
+	MaxJoinInterval = 24 * time.Hour
 )
 
 // Limits are the parsed send limits.
 type Limits struct {
-	PerChat, PerGroup, Global Rate
+	PerChat, PerGroup, Global, Joins Rate
 }
 
 // ForKind returns the per-chat limit that applies to a chat kind.
@@ -231,9 +248,11 @@ func DefaultConfig() Config {
 		Version:    ConfigVersion,
 		DeviceName: "Shipyard",
 		DefaultTTL: FormatDuration(DefaultTTL),
-		Limits:     SendLimits{PerChat: DefaultLimitPerChat, PerGroup: DefaultLimitPerGroup, Global: DefaultLimitGlobal},
-		MaxChars:   MaxMessageChars,
-		Humanize:   true,
+		Limits: SendLimits{PerChat: DefaultLimitPerChat, PerGroup: DefaultLimitPerGroup, Global: DefaultLimitGlobal,
+			Joins: DefaultLimitJoins},
+		JoinInterval: DefaultJoinInterval,
+		MaxChars:     MaxMessageChars,
+		Humanize:     true,
 		Media: MediaConfig{Download: defaultMediaDownload(), MaxBytes: DefaultMediaMaxBytes,
 			SendMaxBytes: DefaultMediaSendMaxBytes},
 		MembersTTL: FormatDuration(DefaultMembersTTL),
@@ -265,6 +284,12 @@ func (c Config) Validate() error {
 	}
 	if _, err := ParseRate(c.Limits.Global); err != nil {
 		return fmt.Errorf("config: limits.global: %w", err)
+	}
+	if _, err := ParseRate(c.Limits.Joins); err != nil {
+		return fmt.Errorf("config: limits.joins: %w", err)
+	}
+	if d, err := ParseDuration(c.JoinInterval); err != nil || d < MinJoinInterval || d > MaxJoinInterval {
+		return fmt.Errorf("config: join_interval %q must be a duration between 1m and 1d (e.g. 10m)", c.JoinInterval)
 	}
 	if c.MaxChars < 1 || c.MaxChars > MaxMessageChars {
 		return fmt.Errorf("config: max_chars must be between 1 and %d", MaxMessageChars)
@@ -342,6 +367,7 @@ func (c Config) ParsedLimits() Limits {
 	l.PerChat, _ = ParseRate(c.Limits.PerChat)
 	l.PerGroup, _ = ParseRate(c.Limits.PerGroup)
 	l.Global, _ = ParseRate(c.Limits.Global)
+	l.Joins, _ = ParseRate(c.Limits.Joins)
 	return l
 }
 
@@ -351,6 +377,15 @@ func (c Config) DefaultTTLDuration() time.Duration {
 	d, err := ParseTTL(c.DefaultTTL)
 	if err != nil {
 		return DefaultTTL
+	}
+	return d
+}
+
+// JoinIntervalDuration is JoinInterval parsed, the default if invalid.
+func (c Config) JoinIntervalDuration() time.Duration {
+	d, err := ParseDuration(c.JoinInterval)
+	if err != nil {
+		d, _ = ParseDuration(DefaultJoinInterval)
 	}
 	return d
 }
@@ -379,6 +414,16 @@ func (c *Config) Set(key, value string) error {
 		c.Limits.PerGroup = value
 	case "limit-global":
 		c.Limits.Global = value
+	case "limit-joins":
+		c.Limits.Joins = value
+	case "join-interval":
+		c.JoinInterval = value
+	case "allow-joins":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("config: allow-joins: %q is not true/false", value)
+		}
+		c.AllowJoins = b
 	case "allow-groups":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -459,7 +504,7 @@ func (c *Config) Set(key, value string) error {
 // one of them: pause/resume have their own commands.
 var ConfigKeys = []string{"device-name", "default-ttl", "limit-per-chat", "limit-per-group", "limit-global",
 	"allow-groups", "max-chars", "humanize", "fairway-addr", "include-own", "publish-events", "api-addr",
-	"media-download", "media-max-size", "media-send-max-size", "members-ttl"}
+	"media-download", "media-max-size", "media-send-max-size", "members-ttl", "allow-joins", "limit-joins", "join-interval"}
 
 // LoadConfig reads path, returning DefaultConfig when it does not exist.
 func LoadConfig(path string) (Config, error) {

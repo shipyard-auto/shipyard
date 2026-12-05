@@ -45,7 +45,7 @@ Shipyard stores all state under `~/.shipyard/`:
 | `~/.shipyard/crew/` | Crew addon state and agent definitions |
 | `~/.shipyard/crew/tools/` | Reusable tool definitions for crew agents |
 | `~/.shipyard/comms/` | Comms channels and per-channel secrets |
-| `~/.shipyard/comms/whatsapp/` | WhatsApp session keys, archive (SQLite, TTL-bound), `media/` attachments of watched chats (deleted with their message), member events of tracked groups (hashed, `members.key` 0600), daemon status |
+| `~/.shipyard/comms/whatsapp/` | WhatsApp session keys, archive (SQLite, TTL-bound), `media/` attachments of watched chats (deleted with their message), member events of tracked groups (hashed, `members.key` 0600), join request log (`joins` table), daemon status |
 
 ## Build and Test
 
@@ -638,7 +638,11 @@ policy-checked sending of text and files (allowlist, prior conversation, rate
 limits, pause; `send --file`, API `media` + `/v1/upload`), and group
 membership analytics (`group info` counts, `members track` events with
 HMAC-hashed members, scope `whatsapp.members`, which never grants message
-reads).
+reads), and the number's own participation in groups (`group preview|join|leave`
+by invite link: opt-in `allow-joins`, `limits.joins` 3/1d, `join-interval`
+10m, pause; states `joined|pending|already_member`; catalog updated from
+`events.JoinedGroup`/own leave; topic `whatsapp.group.self`; scope
+`whatsapp.join`, which never grants reads. No crew tool for joining, by design).
 install/update/uninstall are handled by the core; everything else passes
 through to the addon, whose `help` is the full reference (written for agents):
 
@@ -647,10 +651,11 @@ shipyard comms whatsapp install
 shipyard comms whatsapp pair            # QR, or --phone for a code
 shipyard comms whatsapp help            # overview; help <command|topic>
 shipyard comms whatsapp send "Vini" --text "oi" --idempotency-key K
+shipyard comms whatsapp group join https://chat.whatsapp.com/<code> --json
 ```
 
-Addon exit codes are preserved through the passthrough (e.g. 3 = send
-refused by policy).
+Addon exit codes are preserved through the passthrough (e.g. 3 = send or
+join refused by policy).
 
 External systems integrate through fairway (signed requests, webhooks for
 new messages, cursor catch-up, media, sending): the contract lives in

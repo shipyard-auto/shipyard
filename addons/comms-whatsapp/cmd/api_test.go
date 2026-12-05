@@ -49,6 +49,9 @@ func TestAPICommands(t *testing.T) {
 		// Nested paths get a flat file name.
 		"groups/info":   {wa.APIGroupInfoPath, "whatsapp.members", 30 * time.Second},
 		"groups/events": {wa.APIGroupEventsPath, "whatsapp.members", 30 * time.Second},
+		"groups/invite": {wa.APIGroupInvitePath, "whatsapp.join", 30 * time.Second},
+		"groups/join":   {wa.APIGroupJoinPath, "whatsapp.join", 60 * time.Second},
+		"groups/leave":  {wa.APIGroupLeavePath, "whatsapp.join", 60 * time.Second},
 	} {
 		file := filepath.Join(p.APIRoutes, strings.ReplaceAll(name, "/", "-")+".json")
 		st, err := os.Stat(file)

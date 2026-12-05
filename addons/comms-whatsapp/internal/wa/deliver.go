@@ -155,6 +155,23 @@ func (d *Deliverer) PublishMembers(ev MemberEvent) bool {
 	return d.enqueue(deliveryJob{path: EventsPath, body: body, traceID: newTraceID(), chatJID: ev.ChatJID})
 }
 
+// PublishSelf sends a change of the account's own participation as a
+// whatsapp.group.self event scoped JoinScope(<group>).
+func (d *Deliverer) PublishSelf(ev SelfEvent) bool {
+	body, err := json.Marshal(struct {
+		ID         string    `json:"id"`
+		Topic      string    `json:"topic"`
+		Scope      string    `json:"scope"`
+		Source     string    `json:"source"`
+		OccurredAt time.Time `json:"occurred_at"`
+		Data       SelfEvent `json:"data"`
+	}{ev.ID, SelfEventTopic, JoinScope(ev.ChatJID), "comms-whatsapp", ev.Timestamp, ev})
+	if err != nil {
+		return false
+	}
+	return d.enqueue(deliveryJob{path: EventsPath, body: body, traceID: newTraceID(), chatJID: ev.ChatJID})
+}
+
 func (d *Deliverer) enqueue(job deliveryJob) bool {
 	select {
 	case d.queue <- job:

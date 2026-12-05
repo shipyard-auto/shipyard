@@ -86,6 +86,9 @@ without a resource covers every chat.
 | `whatsapp.send:<chat jid>` | sending to that chat (`/send`), uploading (`/upload`), `/limits` |
 | `events.subscribe:whatsapp.group.members` | registering a webhook for membership changes (§6) |
 | `whatsapp.members:<group jid>` | that group's counts (`/groups/info`) and membership events (`/groups/events`, webhooks); **no** message access (§6) |
+| `whatsapp.join` (no resource) | inspecting invites and joining groups by link (`/groups/invite`, `/groups/join`); **no** message access (§7) |
+| `whatsapp.join:<group jid>` | leaving that group (`/groups/leave`) and receiving its `whatsapp.group.self` events (§7) |
+| `events.subscribe:whatsapp.group.self` | registering a webhook for the number's own joins and leaves (§7) |
 
 Find JIDs with `shipyard comms whatsapp chats --watched`. Use
 `fairway client scopes <id> --scope …` to replace a client's scopes,
@@ -448,7 +451,165 @@ Without `chat`, the response covers every group the client may see. Events
 are kept for 90 days (`config set members-ttl`). Untracking a group deletes
 its stored events.
 
-## 7. Errors and troubleshooting
+## 7. Joining and leaving groups (optional)
+
+For a client that adds source groups by invite link instead of someone
+joining from the phone. Available from comms-whatsapp 0.11.0. Joining is
+visible to the group's members and, done in bursts, is a pattern WhatsApp
+penalizes, so it sits behind the same kind of policy as sending, enforced by
+the daemon whoever asks:
+
+| Rule | Default | Change with |
+|---|---|---|
+| Opt-in | off | `config set allow-joins true` |
+| Join limit (requests that joined or wait for approval) | 3 per day | `limits set joins 5/1d` |
+| Minimum interval between two join requests | 10 min | `limits set join-interval 30m` |
+| Pause (`pause`) | — | blocks joins and leaves too |
+| Not connected | — | refused at once, never queued |
+
+`limits` (and `/limits`) shows the join limit with its usage, the interval
+and when the next request is allowed. Leaving needs no opt-in and does not
+count.
+
+**Joining does not grant reading.** `whatsapp.join` lets the client get in,
+not read: it still needs `whatsapp.read:<group jid>` from the operator, and
+the group must be watched (`watch`) for messages to be archived and
+published. Joining and watching stay separate steps, so a message that
+arrives in the seconds between them is not archived.
+
+**Operator setup**
+
+```bash
+shipyard comms whatsapp config set allow-joins true
+shipyard comms whatsapp api enable          # rewrites the route files, adding groups-invite/-join/-leave
+shipyard fairway route add --from-file ~/.shipyard/comms/whatsapp/api-routes/groups-invite.json
+shipyard fairway route add --from-file ~/.shipyard/comms/whatsapp/api-routes/groups-join.json
+shipyard fairway route add --from-file ~/.shipyard/comms/whatsapp/api-routes/groups-leave.json
+shipyard fairway client scopes promo-manager … \
+  --scope whatsapp.join --scope events.subscribe:whatsapp.group.self
+```
+
+On the same machine the CLI does the same, with the same policy:
+
+```bash
+shipyard comms whatsapp group preview https://chat.whatsapp.com/<code> --json
+shipyard comms whatsapp group join https://chat.whatsapp.com/<code> --json
+shipyard comms whatsapp group leave <group jid|name> --json
+```
+
+Exit code 0 is success, `pending` and `already_member` included; 3 is a
+policy refusal (the code is in the message); anything else is a failure.
+
+### 7.1 Inspecting an invite
+
+```
+POST /api/whatsapp/groups/invite  {"invite": "https://chat.whatsapp.com/<code>"}
+→ 200 {"jid": "120363…@g.us", "name": "Ofertas do Zé", "participants": 812,
+       "approval_required": false, "announce": false, "community": false,
+       "already_member": false, "fetched_at": "2026-12-02T14:00:00Z", "cached": false}
+```
+
+`invite` is the link or the bare code. Nothing is joined. Counts only: the
+member list is never exposed. Lookups are cached 10 minutes per invite and
+WhatsApp is asked at most once a minute per invite (an invalid or revoked
+answer is repeated within that minute without asking again). Neither the
+opt-in nor pause applies, since this only reads. `community: true` is a
+community (parent group), which cannot be joined; its groups can, by their
+own links.
+
+### 7.2 Joining
+
+```
+POST /api/whatsapp/groups/join  {"invite": "https://chat.whatsapp.com/<code>"}
+→ 200 {"state": "joined", "jid": "120363…@g.us", "name": "Ofertas do Zé",
+       "participants": 812, "approval_required": false}
+```
+
+| `state` | Meaning |
+|---|---|
+| `joined` | the number is a member now. The group is already in the catalog: `/chats`, `watch` and scopes on its JID work right away |
+| `pending` | the group requires an admin's approval; the request was sent and waits. Approval arrives as a `whatsapp.group.self` event `joined` (§7.4) |
+| `already_member` | the number already participates; nothing was sent and no limit was used |
+
+A join is idempotent per group: repeating it answers `already_member`, or
+`pending` while a request sent in the last 24 hours waits (it is not sent
+again). `pending` counts against the limit, since the request went out;
+`already_member` and refusals do not. A request WhatsApp rejected
+(`join_failed`) does not count against the daily limit but does start the
+minimum interval.
+
+**WhatsApp does not report rejections.** A `pending` request that an admin
+declines never turns into anything: give it a deadline on your side.
+
+### 7.3 Leaving
+
+```
+POST /api/whatsapp/groups/leave  {"chat": "120363…@g.us"}
+→ 200 {"state": "left", "jid": "120363…@g.us", "name": "Ofertas do Zé",
+       "stopped_watch": true, "stopped_tracking": false}
+```
+
+`chat` is a JID or name, and the client needs `whatsapp.join:<that jid>` (or
+the bare scope). `state` is `left`, or `already_left` when the number was not
+a member (nothing was sent). Leaving stops watching and member tracking of
+the group: nothing more can arrive. What was already archived is kept and
+expires with its TTL. Joining again later does not resume them; `watch`
+again.
+
+### 7.4 Participation events (webhook)
+
+Subscribe as in §4.1, with topic `whatsapp.group.self`. One event per change
+of the number's own participation, however it happened (this API, the CLI,
+the phone, an admin):
+
+```json
+{"id": "evt_wa_gs_3c9a…", "topic": "whatsapp.group.self",
+ "scope": "whatsapp.join:120363…@g.us", "source": "comms-whatsapp",
+ "occurred_at": "2026-12-02T14:00:00Z",
+ "data": {
+   "schema_version": 1,
+   "id": "evt_wa_gs_3c9a…",
+   "ts": "2026-12-02T14:00:00Z",
+   "chat_jid": "120363…@g.us",
+   "chat_name": "Ofertas do Zé",
+   "action": "joined",
+   "via": "invite_link"}}
+```
+
+| `action` | When |
+|---|---|
+| `joined` | the number became a member: a join, an approved request, an admin adding it, or a join from the phone |
+| `request_sent` | a join ended `pending` |
+| `left` | the number left (this API, the CLI or the phone) |
+| `removed` | an admin removed the number |
+
+`via` is `invite_link` (joined by link), `added` (by an admin) or `null`
+(unknown, and always for `left` and `removed`). Dedupe on `id`. A change is
+published once, even when both the join call and WhatsApp's own notification
+report it. Changes made while the daemon was off are reconciled into the
+catalog when it reconnects (`left_at` in `/chats`) but are not published.
+
+### 7.5 Errors
+
+| HTTP | `code` | Meaning |
+|---|---|---|
+| 403 | `forbidden` | the client lacks `whatsapp.join` (for invite/join: on every group) |
+| 403 | `joins_disabled` | the operator has not run `config set allow-joins true` |
+| 400 | `invite_invalid` | malformed link, or no such invite |
+| 410 | `invite_revoked` | the link was revoked |
+| 400 | `not_a_group` | the invite is a community's, or (leave) the chat is not a group |
+| 429 | `rate_limited` | join limit or minimum interval; wait `Retry-After` |
+| 503 | `paused`, `not_connected` | the number is paused, or the daemon is offline from WhatsApp |
+| 502 | `join_failed`, `leave_failed` | WhatsApp refused (group full, banned…); the message carries its reason |
+| 502 | `fetch_failed` | WhatsApp did not answer an invite lookup |
+
+Over the local socket the same codes come in `error.data.code`, with
+`retry_after_seconds` when it applies.
+
+The invite is a credential: whoever has the link can join. The daemon never
+stores it, and its logs carry only a 4-character prefix and a keyed hash.
+
+## 8. Errors and troubleshooting
 
 There are two error shapes.
 
@@ -470,7 +631,7 @@ There are two error shapes.
 | Image event, but `/media` returns 404 | `media_status` is not `stored` (see `media_reason`), or the file expired with its message |
 | `/send` returns 413 from fairway | body over 4 MB: use `/upload` |
 
-## 8. Checklist for a production client
+## 9. Checklist for a production client
 
 - [ ] Secret read from a file or secret store, never logged; supports rotation.
 - [ ] Clock synced (NTP).

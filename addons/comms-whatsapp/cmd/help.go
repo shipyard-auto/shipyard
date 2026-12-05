@@ -104,9 +104,13 @@ Keys:
                   16MB, max 100MB)
   members-ttl     retention of member events of tracked groups (default 90d,
                   1h-90d; read at daemon start)
+  allow-joins     true/false: permit joining groups by invite link (default
+                  false; see 'help group')
+  limit-joins     max group join requests, "<count>/<window>" (default 3/1d)
+  join-interval   minimum time between two join requests (default 10m, 1m-1d)
 
 Pausing is not a key: use pause / resume.`,
-		examples: []string{"config", "config set default-ttl 7d", "config set allow-groups true",
+		examples: []string{"config", "config set default-ttl 7d", "config set allow-groups true", "config set allow-joins true",
 			"config set media-download image,audio", "config set media-max-size 50MB"},
 	},
 	{
@@ -292,7 +296,23 @@ POST <prefix>/groups/events  body (all optional):
   {"chat":"<jid|name>", "since":"7d", "after":"<next_cursor>", "limit":100}
   → {"events":[<member event, see 'help members'>…], "next_cursor":"…",
      "has_more":false}
-  Same cursor rules as /messages; only tracked groups have events.`,
+  Same cursor rules as /messages; only tracked groups have events.
+
+Joining and leaving groups (scope whatsapp.join; grants no message or
+membership access — reading a joined group still needs whatsapp.read):
+POST <prefix>/groups/invite  {"invite":"https://chat.whatsapp.com/<code>"}
+  → {"jid","name","participants","approval_required","announce",
+     "community","already_member","fetched_at","cached"}
+POST <prefix>/groups/join    {"invite":"…"}
+  → {"state":"joined|pending|already_member","jid","name","participants",
+     "approval_required"}
+  invite and join need whatsapp.join on every group (bare scope or ":*").
+POST <prefix>/groups/leave   {"chat":"<jid|name>"}
+  → {"state":"left|already_left","jid","name","stopped_watch",
+     "stopped_tracking"}   needs whatsapp.join:<group jid> (or the bare scope)
+  Refusals: 403 joins_disabled, 400 invite_invalid/not_a_group, 410
+  invite_revoked, 429 rate_limited + Retry-After, 503 paused/not_connected,
+  502 join_failed/leave_failed/fetch_failed. See 'help group'.`,
 		examples: []string{"api enable", "api", "api enable --addr 127.0.0.1:9877 --prefix /api/whatsapp", "api rotate-token", "api disable"},
 	},
 	{
@@ -331,9 +351,10 @@ filter, scopes are fairway's.`,
 	},
 	{
 		name: "group", group: "Groups",
-		usage:   "group info <group> [--refresh] [--json]",
-		summary: "show a group's member and admin counts (from WhatsApp)",
-		details: `Asks WhatsApp's servers for the group's metadata through the running daemon
+		usage:   "group info <group> | group preview <link|code> | group join <link|code> | group leave <group> [--refresh] [--json]",
+		summary: "group counts; inspect an invite, join by link, leave",
+		details: `info <group>
+Asks WhatsApp's servers for the group's metadata through the running daemon
 and prints counts only — the member list and numbers are never shown:
 
   {"jid","name","participants","admins","self_is_admin","fetched_at","cached"}
@@ -345,8 +366,60 @@ the cache but not the one-minute pace; within it the cached answer comes back
 with "cached":true. If the last fetch failed and a minute has not passed, the
 answer is an error with the seconds to wait. Needs the daemon and a group the
 account belongs to. Over time, member events ('members') say who came and
-went between counts.`,
-		examples: []string{`group info "Fisgou Descontos #12"`, "group info 120363431473592108@g.us --json", "group info <group> --refresh"},
+went between counts.
+
+preview <link|code>
+Resolves an invite (https://chat.whatsapp.com/<code>, or the code) without
+joining: {"jid","name","participants","approval_required","announce",
+"community","already_member","fetched_at","cached"}. Counts only. Cached 10
+minutes per invite, asked at most once a minute (an invalid or revoked answer
+is repeated within that minute). A read: allow-joins and pause do not apply.
+
+join <link|code>
+Joins the group behind the invite. The daemon checks, in order (the first
+failure wins; only step 5 asks WhatsApp anything — a read — and the join
+request itself goes out only after every check passed):
+
+  1. not an invite link or code                                 invite_invalid
+  2. allow-joins is off ('config set allow-joins true')         joins_disabled
+  3. paused                                                     paused
+  4. not connected                                              not_connected
+  5. invite unknown / revoked (lookup, cached as in preview)    invite_invalid / invite_revoked
+  6. the invite is a community (parent group)                   not_a_group
+  7. already a member → state already_member, nothing sent      —
+  8. a request sent in the last 24h still waits → pending       —
+  9. over limit-joins (default 3/1d) or within join-interval    rate_limited
+     (default 10m) of the last request
+  10. WhatsApp refused (group full, banned…)                    join_failed
+
+Success is one of: joined (a member now; the group is in 'chats' at once and
+'watch' works), pending (the group needs an admin's approval; the request
+waits, and approval shows up as a whatsapp.group.self "joined" event —
+WhatsApp does not report rejections), already_member. pending counts against
+the limit; already_member and refusals do not; a join_failed request starts
+join-interval but does not count. Joining does not watch: run 'watch <jid>'
+next. Exit code 0 for every success, 3 for a refusal.
+
+leave <group>
+Leaves the group (JID, name or phone). Pause applies; allow-joins and the
+join limits do not. state is left, or already_left when the account was not a
+member (nothing sent). Watching and member tracking of the group stop; what
+was archived stays and expires with its TTL. Rejoining does not resume them.
+
+Every change of the account's own participation — this command, the API,
+the phone, an admin adding or removing it, an approved request — updates
+the catalog at once (left groups carry left_at in 'chats --json') and is
+published to fairway as topic whatsapp.group.self, scope
+whatsapp.join:<group jid>:
+  {"schema_version":1, "id":"evt_wa_gs_…", "ts", "chat_jid", "chat_name",
+   "action":"joined|left|removed|request_sent", "via":"invite_link|added|null"}
+Each change is published once (dedupe on id). Changes made while the daemon
+was off are reconciled into the catalog on connect but not published.
+Invites are credentials: they are never stored, and logs carry only a short
+prefix and a keyed hash.`,
+		examples: []string{`group info "Fisgou Descontos #12"`, "group info 120363431473592108@g.us --json", "group info <group> --refresh",
+			"group preview https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv --json", "group join https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv",
+			`group leave "Ofertas do Zé" --json`},
 	},
 	{
 		name: "members", group: "Groups",
@@ -429,7 +502,7 @@ prior conversation, and sends count against the limits (see 'help sending',
 	},
 	{
 		name: "limits", group: "Sending",
-		usage:   "limits [chat] [--json] | limits set <per-chat|per-group|global> <count>/<window> | limits reset",
+		usage:   "limits [chat] [--json] | limits set <per-chat|per-group|global|joins> <count>/<window> | limits set join-interval <duration> | limits reset",
 		summary: "show send limits with live usage; change or reset them",
 		details: `Shows, in plain words, how many messages may be sent per contact, per group
 and overall, how many were sent in the current window, how many are left and
@@ -442,19 +515,21 @@ Limits are sliding windows over the send log (they survive restarts):
   per-chat   each contact          default 6 per 10 minutes
   per-group  each group            default 20 per hour
   global     all chats together    default 60 per hour
+  joins      group join requests   default 3 per day, at least 10m apart
+             (join-interval); see 'help group'
 
 'limits set' takes <count>/<window>; windows accept 10m, 1h, 1d or a bare
 unit (20/h, 60/hour, 100/day), between 1 minute and 1 day. Changes apply to
 the next send without a restart. 'limits reset' restores the defaults.
 Agents can read the same data with the wa_limits tool.`,
-		examples: []string{"limits", `limits "Vini Eduqo"`, "limits set per-group 30/h", "limits reset", "limits --json"},
+		examples: []string{"limits", `limits "Vini Eduqo"`, "limits set per-group 30/h", "limits set joins 5/1d", "limits set join-interval 30m", "limits reset", "limits --json"},
 	},
 	{
 		name: "pause", group: "Sending",
 		usage:   "pause",
-		summary: "emergency stop: refuse every send until resume",
-		details: `Sets paused=true in config.json. Takes effect on the next send, without a
-restart. Archiving continues.`,
+		summary: "emergency stop: refuse every send, join and leave until resume",
+		details: `Sets paused=true in config.json. Takes effect on the next send, join or
+leave, without a restart. Archiving continues.`,
 		examples: []string{"pause"},
 	},
 	{
@@ -587,6 +662,14 @@ same way as topic whatsapp.group.members, scope whatsapp.members:<group jid>
       --scope events.subscribe:whatsapp.group.members \
       --scope 'whatsapp.members:<group jid>'
   shipyard fairway subscription add <client> --topic whatsapp.group.members \
+      --url https://…
+
+Changes of the account's own participation (joined, left, removed,
+request_sent; payload in 'help group') are published as topic
+whatsapp.group.self, scope whatsapp.join:<group jid>:
+  shipyard fairway client scopes <client> \
+      --scope events.subscribe:whatsapp.group.self --scope whatsapp.join
+  shipyard fairway subscription add <client> --topic whatsapp.group.self \
       --url https://…`},
 	{"agent-tools", "crew tool contract for wa_send, wa_chats and wa_history", `'tools install' writes crew tool definitions that run '<binary> tool <name>'.
 Input: one JSON object on stdin. Output: an envelope on stdout, exit 0.
@@ -672,7 +755,8 @@ attachment (history shows it) and expires with the message. 'sent' lists
 each send with its kind.`},
 	{"exit-codes", "exit codes of every command", `  0   success
   1   usage or runtime error (daemon not running, chat not found, …)
-  3   send refused by the policy (send only; the code is in the message)
+  3   refused by the policy (send, group join/leave/preview; the code is in
+      the message)
   10  serve: another process owns the session (daemon already running)
   20  serve: not paired
   30  serve: runtime error, or the session was taken over by another client

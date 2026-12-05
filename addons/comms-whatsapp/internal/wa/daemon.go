@@ -97,11 +97,15 @@ func Serve(ctx context.Context, opts ServeOptions) error {
 	go downloader.Run(ctx)
 	// Without its key, membership tracking stays off; everything else runs.
 	var members *MemberEvents
+	var inviteRef func(string) string
 	if key, err := EnsureMembersKey(opts.Paths.MembersKey); err != nil {
 		log.Error(yardlogs.EventWAArchiveError, slog.String(yardlogs.KeyMessage, "member events disabled"), slog.String(yardlogs.KeyError, err.Error()))
 	} else {
 		members = &MemberEvents{Archive: arch, Dir: sess.Directory(), Hasher: NewMemberHasher(key), Publish: deliverer.PublishMembers, Log: log}
+		inviteRef = InviteRefWith(NewMemberHasher(key))
 	}
+	self := &SelfEvents{Archive: arch, Publish: deliverer.PublishSelf, Log: log}
+	membership := &Membership{Archive: arch, Client: sess.Groups(), Config: cfgCache.Get, Self: self, InviteRef: inviteRef, Log: log}
 	groups := &GroupInfoCache{Fetch: sess.Client.GetGroupInfo, Own: sess.Directory().Own, Log: log}
 	h := &Handler{
 		Archive:   arch,
@@ -116,6 +120,7 @@ func Serve(ctx context.Context, opts ServeOptions) error {
 		Media:     func() MediaConfig { cfg, _ := cfgCache.Get(); return cfg.Media },
 		Download:  downloader.Enqueue,
 		Members:   members,
+		Self:      self,
 	}
 	sess.Client.AddEventHandler(func(evt any) { h.Handle(ctx, evt) })
 
@@ -140,7 +145,7 @@ func Serve(ctx context.Context, opts ServeOptions) error {
 		Now:     time.Now,
 		Sleep:   SleepCtx,
 	}
-	rpc := &RPCServer{Outbox: outbox, Tracker: tracker, Log: log, Groups: groups}
+	rpc := &RPCServer{Outbox: outbox, Tracker: tracker, Log: log, Groups: groups, Membership: membership}
 	var uploads *UploadStore
 	// The query API is optional; failing to bind it is logged, not fatal:
 	// receiving and sending keep working.
@@ -150,13 +155,14 @@ func Serve(ctx context.Context, opts ServeOptions) error {
 			log.Error(yardlogs.EventWAAPIError, slog.String(yardlogs.KeyMessage, "uploads disabled"), slog.String(yardlogs.KeyError, err.Error()))
 		}
 		api := &APIServer{
-			Archive: arch,
-			Token:   func() (string, error) { return ReadAPIToken(opts.Paths.APIToken) },
-			Self:    func() types.JID { pn, _ := sess.Directory().Own(); return pn },
-			Log:     log,
-			Outbox:  outbox,
-			Uploads: uploads,
-			Groups:  groups,
+			Archive:    arch,
+			Token:      func() (string, error) { return ReadAPIToken(opts.Paths.APIToken) },
+			Self:       func() types.JID { pn, _ := sess.Directory().Own(); return pn },
+			Log:        log,
+			Outbox:     outbox,
+			Uploads:    uploads,
+			Groups:     groups,
+			Membership: membership,
 		}
 		if stop, err := ServeAPI(ctx, cfg.APIAddr, api.Handler()); err != nil {
 			log.Error(yardlogs.EventWAAPIError, slog.String(yardlogs.KeyMessage, "query API not started"), slog.String(yardlogs.KeyError, err.Error()))

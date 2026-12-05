@@ -26,6 +26,9 @@ import (
 //	send   SendRequest → SendResult
 //	limits {chat?} → LimitsReport
 //	group_info {chat, refresh?} → GroupInfo
+//	group_invite_info {invite, refresh?} → InviteInfo
+//	group_join {invite} → JoinResult
+//	group_leave {chat} → LeaveResult
 //
 // Refusals carry their SendCode in error.data.code so clients can branch
 // on it without parsing messages.
@@ -78,6 +81,13 @@ var sendCodeNumbers = map[SendCode]int{
 	CodeUnknownChat:    -32017,
 	CodeSendFailed:     -32018,
 	CodeGroupsDisabled: -32019,
+	CodeJoinsDisabled:  -32020,
+	CodeInviteInvalid:  -32021,
+	CodeInviteRevoked:  -32022,
+	CodeNotAGroup:      -32023,
+	CodeJoinFailed:     -32024,
+	CodeLeaveFailed:    -32025,
+	CodeFetchFailed:    -32026,
 }
 
 const (
@@ -97,6 +107,9 @@ type RPCServer struct {
 	Log     *slog.Logger
 	// Groups answers group_info; nil disables it.
 	Groups *GroupInfoCache
+	// Membership answers group_invite_info, group_join and group_leave;
+	// nil disables them.
+	Membership *Membership
 }
 
 // ListenRPC binds the socket at path with mode 0600. A leftover socket
@@ -227,9 +240,65 @@ func (s *RPCServer) dispatch(ctx context.Context, req rpcRequest) (any, *RPCErro
 			return nil, &RPCError{Code: sendCodeNumbers[se.Code], Message: se.Msg, Data: &rpcErrData{Code: se.Code}}
 		}
 		return nil, &RPCError{Code: rpcInternal, Message: err.Error()}
+	case "group_invite_info", "group_join", "group_leave":
+		return s.membership(ctx, req)
 	default:
 		return nil, &RPCError{Code: rpcMethodNotFound, Message: "unknown method " + req.Method}
 	}
+}
+
+// InviteParams are the params of group_invite_info and group_join.
+type InviteParams struct {
+	Invite  string `json:"invite"` // link or code
+	Refresh bool   `json:"refresh,omitempty"`
+}
+
+// LeaveParams are the params of group_leave.
+type LeaveParams struct {
+	Chat string `json:"chat"` // JID, name or phone
+}
+
+func (s *RPCServer) membership(ctx context.Context, req rpcRequest) (any, *RPCError) {
+	if s.Membership == nil {
+		return nil, &RPCError{Code: rpcInternal, Message: "joining and leaving groups is not available on this daemon"}
+	}
+	invalid := func(err error) *RPCError {
+		return &RPCError{Code: sendCodeNumbers[CodeInvalid], Message: "invalid params: " + err.Error(), Data: &rpcErrData{Code: CodeInvalid}}
+	}
+	var res any
+	var err error
+	switch req.Method {
+	case "group_invite_info", "group_join":
+		var p InviteParams
+		if e := json.Unmarshal(req.Params, &p); e != nil {
+			return nil, invalid(e)
+		}
+		if req.Method == "group_join" {
+			res, err = s.Membership.Join(ctx, JoinRequest{Invite: p.Invite})
+		} else {
+			res, err = s.Membership.Preview(ctx, p.Invite, p.Refresh)
+		}
+	default:
+		var p LeaveParams
+		if e := json.Unmarshal(req.Params, &p); e != nil {
+			return nil, invalid(e)
+		}
+		res, err = s.Membership.Leave(ctx, LeaveRequest{Chat: p.Chat})
+	}
+	if err == nil {
+		return res, nil
+	}
+	var se *SendError
+	if errors.As(err, &se) {
+		data := &rpcErrData{Code: se.Code}
+		if se.RetryAfter > 0 {
+			data.RetryAfterSeconds = max(1, int(se.RetryAfter.Seconds()+0.999))
+		}
+		return nil, &RPCError{Code: sendCodeNumbers[se.Code], Message: se.Msg, Data: data}
+	}
+	s.Log.Error(yardlogs.EventWARPCError, slog.String(yardlogs.KeyMessage, req.Method+" failed internally"),
+		slog.String(yardlogs.KeyError, err.Error()))
+	return nil, &RPCError{Code: rpcInternal, Message: err.Error()}
 }
 
 // limits builds the LimitsReport for an optional chat (name, phone or JID).

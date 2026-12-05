@@ -47,6 +47,10 @@ const (
 	// Group membership (scope whatsapp.members).
 	APIGroupInfoPath   = "/v1/groups/info"
 	APIGroupEventsPath = "/v1/groups/events"
+	// The account's own participation (scope whatsapp.join).
+	APIGroupInvitePath = "/v1/groups/invite"
+	APIGroupJoinPath   = "/v1/groups/join"
+	APIGroupLeavePath  = "/v1/groups/leave"
 )
 
 // Query limits.
@@ -92,6 +96,9 @@ type APIServer struct {
 	Outbox *Outbox
 	// Groups answers /v1/groups/info; nil disables it.
 	Groups *GroupInfoCache
+	// Membership answers /v1/groups/invite, join and leave; nil disables
+	// them.
+	Membership *Membership
 }
 
 // Handler returns the HTTP handler.
@@ -105,10 +112,13 @@ func (s *APIServer) Handler() http.Handler {
 	mux.HandleFunc(APIMediaPath, s.guard(s.media))
 	mux.HandleFunc(APIGroupInfoPath, s.guard(s.groupInfo))
 	mux.HandleFunc(APIGroupEventsPath, s.guard(s.groupEvents))
+	mux.HandleFunc(APIGroupInvitePath, s.guard(s.groupInvite))
+	mux.HandleFunc(APIGroupJoinPath, s.guard(s.groupJoin))
+	mux.HandleFunc(APIGroupLeavePath, s.guard(s.groupLeave))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		apiError(w, http.StatusNotFound, "not_found", "unknown endpoint; use POST "+
 			strings.Join([]string{APIMessagesPath, APIChatsPath, APISendPath, APILimitsPath, APIMediaPath, APIUploadPath,
-				APIGroupInfoPath, APIGroupEventsPath}, ", "))
+				APIGroupInfoPath, APIGroupEventsPath, APIGroupInvitePath, APIGroupJoinPath, APIGroupLeavePath}, ", "))
 	})
 	return mux
 }
@@ -348,7 +358,7 @@ func (s *APIServer) resolveFor(w http.ResponseWriter, r *http.Request, c apiCall
 		return chat, false
 	}
 	s.denied(r, c.ID, "chat not in scopes: "+query)
-	verb := map[string]string{SendScopeName: "send to", MembersScopeName: "see the members of"}[scopeName]
+	verb := map[string]string{SendScopeName: "send to", MembersScopeName: "see the members of", JoinScopeName: "leave"}[scopeName]
 	if verb == "" {
 		verb = "read"
 	}
@@ -631,6 +641,137 @@ var sendStatus = map[SendCode]int{
 	CodePaused:         http.StatusServiceUnavailable,
 	CodeNotConnected:   http.StatusServiceUnavailable,
 	CodeSendFailed:     http.StatusBadGateway,
+	CodeJoinsDisabled:  http.StatusForbidden,
+	CodeInviteInvalid:  http.StatusBadRequest,
+	CodeInviteRevoked:  http.StatusGone,
+	CodeNotAGroup:      http.StatusBadRequest,
+	CodeJoinFailed:     http.StatusBadGateway,
+	CodeLeaveFailed:    http.StatusBadGateway,
+	CodeFetchFailed:    http.StatusBadGateway,
+}
+
+// refusal writes a policy refusal with its status, code and, for
+// rate_limited, Retry-After.
+func refusal(w http.ResponseWriter, se *SendError) {
+	status, ok := sendStatus[se.Code]
+	if !ok {
+		status = http.StatusInternalServerError
+	}
+	var b apiErrorBody
+	b.Error.Code, b.Error.Message = string(se.Code), se.Msg
+	if se.RetryAfter > 0 {
+		secs := max(1, int(se.RetryAfter.Seconds()+0.999))
+		b.Error.RetryAfterSeconds = secs
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+	}
+	apiJSON(w, status, b)
+}
+
+// InviteRequest is the body of POST /v1/groups/invite and /v1/groups/join.
+type InviteRequest struct {
+	Invite string `json:"invite"` // https://chat.whatsapp.com/<code> or the code
+}
+
+// LeaveAPIRequest is the body of POST /v1/groups/leave.
+type LeaveAPIRequest struct {
+	Chat string `json:"chat"` // JID, name or phone
+}
+
+// canJoin: inspecting invites and joining need whatsapp.join on every
+// group (no resource, or '*'), since the group is unknown until joined. A
+// grant for some groups only allows leaving those.
+func (c apiCaller) canJoin() bool { return signing.Grants(c.Scopes, JoinScopeName+":*") }
+
+func (s *APIServer) membershipReady(w http.ResponseWriter) bool {
+	if s.Membership == nil {
+		apiError(w, http.StatusServiceUnavailable, "unavailable", "joining and leaving groups is not available on this daemon")
+		return false
+	}
+	return true
+}
+
+func (s *APIServer) inviteBody(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte) (InviteRequest, bool) {
+	var req InviteRequest
+	if !s.membershipReady(w) {
+		return req, false
+	}
+	if !c.canJoin() {
+		s.denied(r, c.ID, "invite without "+JoinScopeName)
+		apiError(w, http.StatusForbidden, "forbidden", "inspecting invites and joining groups needs scope "+JoinScopeName+" (no resource)")
+		return req, false
+	}
+	if err := decodeBody(body, &req); err != nil {
+		apiError(w, http.StatusBadRequest, "invalid", err.Error())
+		return req, false
+	}
+	if strings.TrimSpace(req.Invite) == "" {
+		apiError(w, http.StatusBadRequest, "invalid", "invite is required")
+		return req, false
+	}
+	return req, true
+}
+
+func (s *APIServer) groupInvite(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte) {
+	req, ok := s.inviteBody(w, r, c, body)
+	if !ok {
+		return
+	}
+	info, err := s.Membership.Preview(r.Context(), req.Invite, false)
+	if !s.membershipError(w, err) {
+		return
+	}
+	apiJSON(w, http.StatusOK, info)
+}
+
+func (s *APIServer) groupJoin(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte) {
+	req, ok := s.inviteBody(w, r, c, body)
+	if !ok {
+		return
+	}
+	res, err := s.Membership.Join(r.Context(), JoinRequest{Invite: req.Invite, Client: c.ID})
+	if !s.membershipError(w, err) {
+		return
+	}
+	apiJSON(w, http.StatusOK, res)
+}
+
+func (s *APIServer) groupLeave(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte) {
+	if !s.membershipReady(w) {
+		return
+	}
+	var req LeaveAPIRequest
+	if err := decodeBody(body, &req); err != nil {
+		apiError(w, http.StatusBadRequest, "invalid", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Chat) == "" {
+		apiError(w, http.StatusBadRequest, "invalid", "chat is required")
+		return
+	}
+	chat, ok := s.resolveFor(w, r, c, req.Chat, JoinScopeName)
+	if !ok {
+		return
+	}
+	res, err := s.Membership.Leave(r.Context(), LeaveRequest{Chat: chat.JID, Client: c.ID})
+	if !s.membershipError(w, err) {
+		return
+	}
+	apiJSON(w, http.StatusOK, res)
+}
+
+// membershipError writes err (if any) and reports whether the caller may
+// go on.
+func (s *APIServer) membershipError(w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return true
+	}
+	var se *SendError
+	if errors.As(err, &se) {
+		refusal(w, se)
+		return false
+	}
+	apiError(w, http.StatusInternalServerError, "internal", "group operation failed")
+	return false
 }
 
 func (s *APIServer) send(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte) {
