@@ -37,8 +37,13 @@ type Event struct {
 	// Scope, set by the producer, is what a subscriber must also hold to
 	// receive this event (e.g. "whatsapp.read:<chat>"). Empty = topic
 	// permission is enough.
-	Scope string          `json:"scope,omitempty"`
-	Data  json.RawMessage `json:"data"`
+	Scope string `json:"scope,omitempty"`
+	// ScopeAny lists alternatives to Scope: holding Scope or any of these
+	// is enough. Producers use it while a resource changes shape, so
+	// clients granted the old form keep receiving. An older fairway that
+	// ignores it falls back to Scope alone (fails closed).
+	ScopeAny []string        `json:"scope_any,omitempty"`
+	Data     json.RawMessage `json:"data"`
 }
 
 // Webhook headers added to the four signing headers.
@@ -323,10 +328,27 @@ func (d *Dispatcher) eligible(sub Subscription, ev Event) (Client, bool) {
 	if !signing.Grants(c.Scopes, fmt.Sprintf(topicPermissionFmt, ev.Topic)) {
 		return Client{}, false
 	}
-	if ev.Scope != "" && !signing.Grants(c.Scopes, ev.Scope) {
+	if !ev.allowedTo(c.Scopes) {
 		return Client{}, false
 	}
 	return c, true
+}
+
+// allowedTo reports whether scopes satisfy the event's own scope: Scope or
+// one of ScopeAny. No scope at all means the topic permission is enough.
+func (ev Event) allowedTo(scopes []string) bool {
+	if ev.Scope == "" && len(ev.ScopeAny) == 0 {
+		return true
+	}
+	if ev.Scope != "" && signing.Grants(scopes, ev.Scope) {
+		return true
+	}
+	for _, alt := range ev.ScopeAny {
+		if signing.Grants(scopes, alt) {
+			return true
+		}
+	}
+	return false
 }
 
 // Publish fans ev out to matching subscriptions and returns how many were

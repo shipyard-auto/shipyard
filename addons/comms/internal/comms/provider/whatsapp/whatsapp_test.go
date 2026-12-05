@@ -78,6 +78,31 @@ func TestSendForwardsToDaemon(t *testing.T) {
 	}
 }
 
+// A channel bound to an account names it on every send; one without it
+// leaves the choice to the daemon (its default account).
+func TestSendNamesTheChannelAccount(t *testing.T) {
+	sock, reqs := fakeDaemon(t, func(map[string]any) string {
+		return `{"jsonrpc":"2.0","id":1,"result":{"msg_id":"X","sent_at":"2026-12-04T10:00:00Z"}}`
+	})
+	p := &Provider{SocketPath: func() (string, error) { return sock, nil }}
+	ch := comms.Channel{Settings: map[string]any{SettingAccount: "n2"}}
+	if _, err := p.Send(context.Background(), ch, nil, msg("5511999999999", "oi", nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-reqs; got["account"] != "n2" {
+		t.Fatalf("request=%v", got)
+	}
+	if _, err := p.Send(context.Background(), comms.Channel{}, nil, msg("5511999999999", "oi", nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-reqs; got["account"] != nil {
+		t.Fatalf("default channel sent account=%v", got["account"])
+	}
+	if ValidateAccount("n2") != nil || ValidateAccount("N2") == nil || ValidateAccount("a/b") == nil {
+		t.Fatal("ValidateAccount")
+	}
+}
+
 func TestSendMapsRefusals(t *testing.T) {
 	sock, _ := fakeDaemon(t, func(map[string]any) string {
 		return `{"jsonrpc":"2.0","id":1,"error":{"code":-32012,"message":"no conversation with Vini yet","data":{"code":"no_history"}}}`

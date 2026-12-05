@@ -9,8 +9,9 @@
 // Contract with shipyard-comms-whatsapp (the only coupling between the two
 // binaries): a unix socket at <comms home>/whatsapp/run/wa.sock speaking
 // line-delimited JSON-RPC 2.0; method "send" takes {chat, text,
-// idempotency_key?} and returns {msg_id, sent_at, …}; refusals carry
-// error.data.code (not_allowed, no_history, rate_limited, paused, …).
+// idempotency_key?, account?} and returns {msg_id, sent_at, …}; refusals
+// carry error.data.code (not_allowed, no_history, rate_limited, paused,
+// unknown_account, …).
 package whatsapp
 
 import (
@@ -22,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -38,6 +40,20 @@ const MetadataIdempotencyKey = "idempotency_key"
 
 // SettingSocket optionally overrides the socket path per channel.
 const SettingSocket = "socket"
+
+// SettingAccount names the daemon account (paired number) a channel sends
+// from; absent means the daemon's default account.
+const SettingAccount = "account"
+
+var accountRe = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
+
+// ValidateAccount checks an account id with the daemon's rule.
+func ValidateAccount(id string) error {
+	if !accountRe.MatchString(id) {
+		return fmt.Errorf("whatsapp: account %q: a lower-case letter followed by up to 15 letters or digits", id)
+	}
+	return nil
+}
 
 // callTimeout covers the daemon's "typing…" delay (≤8s) plus a slow send.
 const callTimeout = 60 * time.Second
@@ -89,6 +105,9 @@ func (p *Provider) Send(ctx context.Context, ch comms.Channel, _ []byte, msg com
 	}
 
 	params := map[string]any{"chat": NormalizeRecipient(to), "text": msg.Body}
+	if a, ok := ch.Settings[SettingAccount].(string); ok && a != "" {
+		params["account"] = a
+	}
 	if key := msg.Metadata[MetadataIdempotencyKey]; key != "" {
 		params["idempotency_key"] = key
 	}

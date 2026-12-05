@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"time"
 
@@ -40,152 +41,236 @@ const PruneInterval = time.Hour
 
 // ServeOptions configures Serve.
 type ServeOptions struct {
-	Paths  Paths
-	Config Config
-	Log    *slog.Logger
+	// Home is the addon root (accounts.json, the shared socket and API).
+	Home string
+	Log  *slog.Logger
 }
 
-// Serve runs the daemon until ctx is cancelled or the session ends. It
-// returns nil on a clean shutdown and *ExitError otherwise.
+// Serve runs the daemon until ctx is cancelled: every account of the
+// installation, the control socket and the query API. An account that
+// fails is retried on its own; Serve only returns early when another
+// daemon already runs. It returns nil on a clean shutdown and *ExitError
+// otherwise.
 func Serve(ctx context.Context, opts ServeOptions) error {
 	log := opts.Log
-	lock, err := AcquireLock(opts.Paths)
+	home := PathsAt(opts.Home)
+	if err := home.Ensure(); err != nil {
+		return &ExitError{Code: ExitRuntime, Err: err}
+	}
+	lock, err := acquireFileLock(home.DaemonLock)
 	if err != nil {
 		if errors.Is(err, ErrSessionBusy) {
-			return &ExitError{Code: ExitAlreadyRunning, Err: err}
+			return &ExitError{Code: ExitAlreadyRunning, Err: errors.New("another daemon is already running for this installation")}
 		}
 		return &ExitError{Code: ExitRuntime, Err: err}
 	}
 	defer lock.Release()
-	if _, err := os.Stat(opts.Paths.Session); errors.Is(err, os.ErrNotExist) {
-		return &ExitError{Code: ExitNotPaired, Err: errNoDevice}
+	// A daemon from before accounts holds only the root account's lock,
+	// not the daemon lock: refuse rather than take its socket away.
+	if socketAnswers(home.Socket) {
+		return &ExitError{Code: ExitAlreadyRunning, Err: errors.New("another daemon is answering on " + home.Socket)}
 	}
 
-	arch, err := archive.Open(ctx, opts.Paths.Archive)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	installCfg := NewConfigCache(home.InstallConfig)
+	sup := &Supervisor{Home: opts.Home, Log: log, PID: os.Getpid()}
+	deliverer := NewDeliverer(func() string {
+		cfg, _ := installCfg.Get()
+		return FairwayAddr(cfg.FairwayAddr, home.FairwayDir)
+	}, log)
+	deliverer.IsDefault = sup.IsDefault
+	go deliverer.Run(ctx)
+	sup.Deps = AccountDeps{Deliverer: deliverer, Token: func() (string, error) { return ReadAPIToken(home.APIToken) }}
+	// Without its key, membership tracking stays off; everything else runs.
+	if key, err := EnsureMembersKey(home.MembersKey); err != nil {
+		log.Error(yardlogs.EventWAArchiveError, slog.String(yardlogs.KeyMessage, "member events disabled"), slog.String(yardlogs.KeyError, err.Error()))
+	} else {
+		h := NewMemberHasher(key)
+		sup.Deps.Hasher = &h
+	}
+
+	// The control socket is the only way to send: every message passes
+	// through its account's Outbox policy, whoever asks.
+	ln, err := ListenRPC(home.Socket)
 	if err != nil {
 		return &ExitError{Code: ExitRuntime, Err: err}
+	}
+	defer func() { _ = os.Remove(home.Socket) }()
+
+	// The query API is optional; failing to bind it is logged, not fatal:
+	// receiving and sending keep working.
+	var stopAPI func()
+	if cfg, _ := installCfg.Get(); cfg.APIAddr != "" {
+		// Without an upload area the API still serves everything else.
+		if sup.Deps.Uploads, err = NewUploadStore(home.Uploads); err != nil {
+			log.Error(yardlogs.EventWAAPIError, slog.String(yardlogs.KeyMessage, "uploads disabled"), slog.String(yardlogs.KeyError, err.Error()))
+		}
+		mux := &APIMux{Accounts: sup, Token: sup.Deps.Token, Log: log}
+		if stop, err := ServeAPI(ctx, cfg.APIAddr, mux.Handler()); err != nil {
+			log.Error(yardlogs.EventWAAPIError, slog.String(yardlogs.KeyMessage, "query API not started"), slog.String(yardlogs.KeyError, err.Error()))
+		} else {
+			sup.SetAPI(cfg.APIAddr)
+			stopAPI = stop
+		}
+	}
+
+	log.Info(yardlogs.EventWADaemonStarted, slog.String(yardlogs.KeyMessage, "whatsapp daemon starting"))
+	rpc := &RPCMux{Accounts: sup, Log: log}
+	rpcDone := make(chan struct{})
+	go func() {
+		defer close(rpcDone)
+		rpc.Serve(ctx, ln)
+	}()
+	supDone := make(chan struct{})
+	go func() {
+		defer close(supDone)
+		sup.Loop(ctx)
+	}()
+
+	prune := time.NewTicker(PruneInterval)
+	defer prune.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			log.Info(yardlogs.EventWADaemonStopped, slog.String(yardlogs.KeyMessage, "whatsapp daemon stopping"))
+			if stopAPI != nil {
+				stopAPI()
+			}
+			<-rpcDone
+			<-supDone
+			return nil
+		case <-prune.C:
+			if sup.Deps.Uploads != nil {
+				sup.Deps.Uploads.Sweep()
+			}
+		}
+	}
+}
+
+// socketAnswers reports whether something accepts connections at path.
+func socketAnswers(path string) bool {
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// RunAccount connects one account and serves it until ctx ends or the
+// session can no longer continue; the error says why it stopped.
+func RunAccount(ctx context.Context, rt *accountRT, deps AccountDeps) error {
+	p, log, tracker := rt.paths, rt.log, rt.tracker
+	lock, err := AcquireLock(p)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	if _, err := os.Stat(p.Session); errors.Is(err, os.ErrNotExist) {
+		return errNoDevice
+	}
+	// Config edits made by the CLI (routes, pause, limits) apply live.
+	cfgCache := NewConfigCache(p.Config)
+	cfg, err := cfgCache.Get()
+	if err != nil {
+		return err
+	}
+	arch, err := archive.Open(ctx, p.Archive)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = arch.Close() }()
-
-	sess, err := OpenSession(ctx, opts.Paths, opts.Config.DeviceName, SlogLogger{L: log})
+	sess, err := OpenSession(ctx, p, cfg.DeviceName, SlogLogger{L: log})
 	if err != nil {
-		return &ExitError{Code: ExitRuntime, Err: err}
+		return err
 	}
 	defer sess.Close()
 	if !sess.Paired() {
-		return &ExitError{Code: ExitNotPaired, Err: errNoDevice}
+		return errNoDevice
 	}
-
-	tracker := NewTracker(opts.Paths.Status, os.Getpid(), nil)
-	finalState, finalDetail := StateStopped, ""
-	defer func() { tracker.SetState(finalState, finalDetail) }()
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	// Config edits made by the CLI (routes, pause, limits) apply live.
-	cfgCache := NewConfigCache(opts.Paths.Config)
-	deliverer := NewDeliverer(func() string {
-		cfg, _ := cfgCache.Get()
-		return FairwayAddr(cfg.FairwayAddr, opts.Paths.FairwayDir)
-	}, log)
-	go deliverer.Run(ctx)
+	account := rt.acct.ID
 	// Downloads queued before the last stop died with that process.
 	if _, err := arch.FailPendingMedia(ctx, "interrupted by a daemon restart"); err != nil {
 		log.Error(yardlogs.EventWAArchiveError, slog.String(yardlogs.KeyMessage, "cannot reset pending media"), slog.String(yardlogs.KeyError, err.Error()))
 	}
 	downloader := NewDownloader(arch, sess.Fetcher(), log)
 	go downloader.Run(ctx)
-	// Without its key, membership tracking stays off; everything else runs.
 	var members *MemberEvents
 	var inviteRef func(string) string
-	if key, err := EnsureMembersKey(opts.Paths.MembersKey); err != nil {
-		log.Error(yardlogs.EventWAArchiveError, slog.String(yardlogs.KeyMessage, "member events disabled"), slog.String(yardlogs.KeyError, err.Error()))
-	} else {
-		members = &MemberEvents{Archive: arch, Dir: sess.Directory(), Hasher: NewMemberHasher(key), Publish: deliverer.PublishMembers, Log: log}
-		inviteRef = InviteRefWith(NewMemberHasher(key))
+	if deps.Hasher != nil {
+		members = &MemberEvents{Account: account, Archive: arch, Dir: sess.Directory(), Hasher: *deps.Hasher, Log: log}
+		inviteRef = InviteRefWith(*deps.Hasher)
 	}
-	self := &SelfEvents{Archive: arch, Publish: deliverer.PublishSelf, Log: log}
+	self := &SelfEvents{Account: account, Archive: arch, Log: log}
+	var deliver func(string, Event) bool
+	var publish func(Event) bool
+	if d := deps.Deliverer; d != nil {
+		deliver, publish = d.Enqueue, d.Publish
+		self.Publish = d.PublishSelf
+		if members != nil {
+			members.Publish = d.PublishMembers
+		}
+	}
 	membership := &Membership{Archive: arch, Client: sess.Groups(), Config: cfgCache.Get, Self: self, InviteRef: inviteRef, Log: log}
 	groups := &GroupInfoCache{Fetch: sess.Client.GetGroupInfo, Own: sess.Directory().Own, Log: log}
 	h := &Handler{
+		Account:   account,
 		Archive:   arch,
 		Dir:       sess.Directory(),
 		Tracker:   tracker,
 		Log:       log,
 		OnFatal:   func(err error) { cancel(err) },
 		Routes:    func() Routes { cfg, _ := cfgCache.Get(); return cfg.Routes },
-		Deliver:   deliverer.Enqueue,
+		Deliver:   deliver,
 		Publishes: func() PublishSelection { cfg, _ := cfgCache.Get(); return cfg.Publish },
-		Publish:   deliverer.Publish,
+		Publish:   publish,
 		Media:     func() MediaConfig { cfg, _ := cfgCache.Get(); return cfg.Media },
 		Download:  downloader.Enqueue,
 		Members:   members,
 		Self:      self,
 	}
-	sess.Client.AddEventHandler(func(evt any) { h.Handle(ctx, evt) })
+	sess.Client.AddEventHandler(func(evt any) {
+		// A bug handling one event must not take the daemon (and every
+		// other account) down: log it and keep going.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error(yardlogs.EventWARPCError, slog.String(yardlogs.KeyMessage, "event handler panicked"),
+					slog.String(yardlogs.KeyError, fmt.Sprint(r)))
+			}
+		}()
+		h.Handle(ctx, evt)
+	})
 
-	log.Info(yardlogs.EventWADaemonStarted, slog.String(yardlogs.KeyMessage, "whatsapp daemon starting"))
+	tracker.SetState(StateConnecting, "")
 	if err := sess.Client.Connect(); err != nil {
-		return &ExitError{Code: ExitRuntime, Err: fmt.Errorf("connect: %w", err)}
+		return fmt.Errorf("connect: %w", err)
 	}
-
-	// The control socket is the only way to send: every message passes
-	// through the Outbox policy, whoever asks.
-	ln, err := ListenRPC(opts.Paths.Socket)
-	if err != nil {
-		return &ExitError{Code: ExitRuntime, Err: err}
-	}
-	defer func() { _ = os.Remove(opts.Paths.Socket) }()
+	ownPN := func() types.JID { pn, _ := sess.Directory().Own(); return pn }
 	outbox := &Outbox{
 		Archive: arch,
 		Sender:  sess.Sender(),
 		Config:  cfgCache.Get,
-		Self:    func() types.JID { pn, _ := sess.Directory().Own(); return pn },
+		Self:    ownPN,
 		Log:     log,
 		Now:     time.Now,
 		Sleep:   SleepCtx,
 	}
-	rpc := &RPCServer{Outbox: outbox, Tracker: tracker, Log: log, Groups: groups, Membership: membership}
-	var uploads *UploadStore
-	// The query API is optional; failing to bind it is logged, not fatal:
-	// receiving and sending keep working.
-	if cfg, _ := cfgCache.Get(); cfg.APIAddr != "" {
-		// Without an upload area the API still serves everything else.
-		if uploads, err = NewUploadStore(opts.Paths.Uploads); err != nil {
-			log.Error(yardlogs.EventWAAPIError, slog.String(yardlogs.KeyMessage, "uploads disabled"), slog.String(yardlogs.KeyError, err.Error()))
-		}
-		api := &APIServer{
-			Archive:    arch,
-			Token:      func() (string, error) { return ReadAPIToken(opts.Paths.APIToken) },
-			Self:       func() types.JID { pn, _ := sess.Directory().Own(); return pn },
-			Log:        log,
-			Outbox:     outbox,
-			Uploads:    uploads,
-			Groups:     groups,
-			Membership: membership,
-		}
-		if stop, err := ServeAPI(ctx, cfg.APIAddr, api.Handler()); err != nil {
-			log.Error(yardlogs.EventWAAPIError, slog.String(yardlogs.KeyMessage, "query API not started"), slog.String(yardlogs.KeyError, err.Error()))
-		} else {
-			tracker.SetAPI(cfg.APIAddr)
-			defer stop()
-		}
-	}
-	rpcDone := make(chan struct{})
-	go func() {
-		defer close(rpcDone)
-		rpc.Serve(ctx, ln)
-	}()
-	defer func() {
-		cancel(nil)
-		<-rpcDone
-	}()
+	rt.setLive(&accountLive{
+		Archive: arch,
+		Self:    ownPN,
+		RPC:     &RPCServer{Account: account, Outbox: outbox, Tracker: tracker, Log: log, Groups: groups, Membership: membership},
+		API: &APIServer{Account: account, Archive: arch, Token: deps.Token, Self: ownPN, Log: log, Outbox: outbox,
+			Uploads: deps.Uploads, Groups: groups, Membership: membership},
+	})
+	defer rt.setLive(nil)
 
 	prune := func() {
-		if uploads != nil {
-			uploads.Sweep()
-		}
-		n, err := arch.Prune(ctx, opts.Config.DefaultTTLDuration())
+		cfg, _ := cfgCache.Get()
+		n, err := arch.Prune(ctx, cfg.DefaultTTLDuration())
 		if err != nil {
 			h.archiveError("", err)
 			return
@@ -193,7 +278,7 @@ func Serve(ctx context.Context, opts ServeOptions) error {
 		if n > 0 {
 			log.Info(yardlogs.EventWAPruned, slog.String(yardlogs.KeyMessage, "expired messages pruned"), slog.Int64(yardlogs.KeyCount, n))
 		}
-		if n, err := arch.PruneGroupEvents(ctx, opts.Config.MembersTTLDuration()); err != nil {
+		if n, err := arch.PruneGroupEvents(ctx, cfg.MembersTTLDuration()); err != nil {
 			h.archiveError("", err)
 		} else if n > 0 {
 			log.Info(yardlogs.EventWAPruned, slog.String(yardlogs.KeyMessage, "expired member events pruned"), slog.Int64(yardlogs.KeyCount, n))
@@ -207,37 +292,12 @@ func Serve(ctx context.Context, opts ServeOptions) error {
 		}
 	}
 	prune()
-
-	heartbeat := time.NewTicker(HeartbeatInterval)
-	defer heartbeat.Stop()
 	pruneTick := time.NewTicker(PruneInterval)
 	defer pruneTick.Stop()
-	var lastWriteErr string
 	for {
 		select {
 		case <-ctx.Done():
-			cause := context.Cause(ctx)
-			log.Info(yardlogs.EventWADaemonStopped, slog.String(yardlogs.KeyMessage, "whatsapp daemon stopping"))
-			switch {
-			case errors.Is(cause, ErrLoggedOut):
-				finalState, finalDetail = StateLoggedOut, cause.Error()
-				return &ExitError{Code: ExitLoggedOut, Err: cause}
-			case errors.Is(cause, ErrStreamReplaced):
-				finalState, finalDetail = StateStreamReplace, cause.Error()
-				return &ExitError{Code: ExitRuntime, Err: cause}
-			}
-			return nil
-		case <-heartbeat.C:
-			tracker.SetDeliveries(deliverer.Counts())
-			// Log a status-file failure once, not every 30s.
-			msg := ""
-			if err := tracker.Heartbeat(); err != nil {
-				msg = err.Error()
-			}
-			if msg != "" && msg != lastWriteErr {
-				log.Error(yardlogs.EventWAStatusError, slog.String(yardlogs.KeyMessage, "cannot write status file"), slog.String(yardlogs.KeyError, msg))
-			}
-			lastWriteErr = msg
+			return context.Cause(ctx)
 		case <-pruneTick.C:
 			prune()
 		}

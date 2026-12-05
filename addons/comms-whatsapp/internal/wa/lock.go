@@ -16,12 +16,18 @@ var ErrSessionBusy = errors.New("whatsapp session is in use by another process (
 // keys make WhatsApp drop one of them ("stream replaced").
 type Lock struct{ f *os.File }
 
-// AcquireLock takes the lock without blocking.
+// AcquireLock takes the account's session lock without blocking.
 func AcquireLock(p Paths) (*Lock, error) {
 	if err := p.Ensure(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(p.Lock, os.O_CREATE|os.O_RDWR, 0o600)
+	return acquireFileLock(p.Lock)
+}
+
+// acquireFileLock takes an exclusive advisory lock on path without
+// blocking; ErrSessionBusy when someone else holds it.
+func acquireFileLock(path string) (*Lock, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp: open lock: %w", err)
 	}

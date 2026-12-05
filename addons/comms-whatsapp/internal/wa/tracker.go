@@ -40,6 +40,14 @@ func (t *Tracker) SetState(st State, detail string) {
 	t.flushLocked()
 }
 
+// SetAccountID records which account the status belongs to.
+func (t *Tracker) SetAccountID(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.s.AccountID = id
+	t.flushLocked()
+}
+
 // SetAccount records the logged-in identity.
 func (t *Tracker) SetAccount(phone, pushName string) {
 	t.mu.Lock()

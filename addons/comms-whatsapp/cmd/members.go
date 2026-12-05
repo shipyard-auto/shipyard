@@ -91,7 +91,7 @@ func runGroup(ctx context.Context, e env, args []string) error {
 // groupCall runs a group RPC; policy refusals exit with ExitRefused, like
 // send.
 func groupCall(ctx context.Context, e env, method string, params, out any) error {
-	err := wa.CallRPC(ctx, e.paths.Socket, method, params, out)
+	err := daemonRPC(ctx, e, method, params, out)
 	var re *wa.RPCError
 	if errors.As(err, &re) {
 		if se := re.SendError(); se != nil {
@@ -103,7 +103,7 @@ func groupCall(ctx context.Context, e env, method string, params, out any) error
 
 func groupInfo(ctx context.Context, e env, group string, refresh, asJSON bool) error {
 	var info wa.GroupInfo
-	if err := wa.CallRPC(ctx, e.paths.Socket, "group_info", wa.GroupInfoParams{Chat: group, Refresh: refresh}, &info); err != nil {
+	if err := daemonRPC(ctx, e, "group_info", wa.GroupInfoParams{Chat: group, Refresh: refresh}, &info); err != nil {
 		var re *wa.RPCError
 		if errors.As(err, &re) && re.Data != nil && re.Data.Code == wa.CodeRateLimited {
 			return fmt.Errorf("%s (group info is fetched at most once a minute per group)", re.Message)

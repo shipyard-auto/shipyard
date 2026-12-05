@@ -140,22 +140,44 @@ func TestBuildReportCreatesNothing(t *testing.T) {
 	}
 }
 
-func TestServeWithoutPairingExits20WithoutCreatingSession(t *testing.T) {
-	p := PathsAt(filepath.Join(t.TempDir(), "wa"))
-	err := Serve(context.Background(), ServeOptions{Paths: p, Config: DefaultConfig(), Log: newHarness(t).h.Log})
-	var exit *ExitError
-	if !errors.As(err, &exit) || exit.Code != ExitNotPaired {
-		t.Fatalf("err=%v", err)
+// Without a paired account the daemon stays up, reporting the account as
+// not paired, so pairing later needs no restart. It never creates a
+// session, and a second daemon refuses to start.
+func TestServeWithoutPairingWaitsWithoutCreatingSession(t *testing.T) {
+	home := shortHome(t)
+	p := PathsAt(home)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, ServeOptions{Home: home, Log: newHarness(t).h.Log}) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, ok, _ := ReadStatus(p.Status)
+		if ok && st.State == StateNotPaired && st.AccountID == DefaultAccountID {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("serve returned early: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status never said not_paired: %+v", st)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if _, err := os.Stat(p.Session); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("serve created session.db")
 	}
-	// A second process holding the lock means "already running".
-	l, _ := AcquireLock(p)
-	defer l.Release()
-	err = Serve(context.Background(), ServeOptions{Paths: p, Config: DefaultConfig(), Log: newHarness(t).h.Log})
-	if !errors.As(err, &exit) || exit.Code != ExitAlreadyRunning {
-		t.Fatalf("locked err=%v", err)
+	var exit *ExitError
+	if err := Serve(context.Background(), ServeOptions{Home: home, Log: newHarness(t).h.Log}); !errors.As(err, &exit) || exit.Code != ExitAlreadyRunning {
+		t.Fatalf("second daemon err=%v", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("serve=%v", err)
+	}
+	if st, _, _ := ReadStatus(p.Status); st.State != StateStopped {
+		t.Fatalf("final state %s", st.State)
 	}
 }
 
@@ -279,4 +301,15 @@ func TestLegacyPublishEventsMigrates(t *testing.T) {
 			t.Fatalf("old key kept: %s", saved)
 		}
 	}
+}
+
+// shortHome is an addon root short enough for a unix socket path.
+func shortHome(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "wa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }

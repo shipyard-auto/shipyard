@@ -36,6 +36,7 @@ var apiEndpoints = []struct {
 	{"groups/invite", wa.APIGroupInvitePath, wa.JoinScopeName, 30 * time.Second},
 	{"groups/join", wa.APIGroupJoinPath, wa.JoinScopeName, 60 * time.Second},
 	{"groups/leave", wa.APIGroupLeavePath, wa.JoinScopeName, 60 * time.Second},
+	{"accounts", wa.APIAccountsPath, wa.AccountsScopeName, 30 * time.Second},
 }
 
 func runAPI(_ context.Context, e env, args []string) error {
@@ -55,7 +56,9 @@ func runAPI(_ context.Context, e env, args []string) error {
 	if len(pos) == 1 {
 		sub = pos[0]
 	}
-	cfg, err := loadConfig(e)
+	// The API belongs to the installation: its address lives in the root
+	// config.json, whichever account is selected.
+	cfg, err := loadInstallConfig(e)
 	if err != nil {
 		return err
 	}
@@ -78,7 +81,7 @@ func runAPI(_ context.Context, e env, args []string) error {
 		}
 		changed := cfg.APIAddr != *addr
 		cfg.APIAddr = *addr
-		if err := saveConfig(e, cfg); err != nil {
+		if err := saveInstallConfig(e, cfg); err != nil {
 			return err
 		}
 		files, err := writeAPIRoutes(e.paths, *addr, *prefix, token)
@@ -94,7 +97,7 @@ func runAPI(_ context.Context, e env, args []string) error {
 			return nil
 		}
 		cfg.APIAddr = ""
-		if err := saveConfig(e, cfg); err != nil {
+		if err := saveInstallConfig(e, cfg); err != nil {
 			return err
 		}
 		fmt.Fprintln(e.stdout, "Query API disabled. Restart the daemon to stop serving it, and remove the fairway routes")

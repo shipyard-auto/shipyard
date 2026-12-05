@@ -94,20 +94,24 @@ func EnsureMembersKey(path string) ([]byte, error) {
 // membership change of one member. Actor and Via are null when WhatsApp
 // does not say.
 type MemberEvent struct {
-	SchemaVersion int       `json:"schema_version"`
-	ID            string    `json:"id"`
-	Timestamp     time.Time `json:"ts"`
-	ChatJID       string    `json:"chat_jid"`
-	ChatName      string    `json:"chat_name"`
-	Action        string    `json:"action"` // join|leave|promote|demote
-	Member        string    `json:"member"`
-	Actor         *string   `json:"actor"`
-	Via           *string   `json:"via"`
+	SchemaVersion int    `json:"schema_version"`
+	ID            string `json:"id"`
+	// Account is the account that saw the change (absent on a
+	// single-account server). Two accounts in one group each report it,
+	// with the same ID.
+	Account   string    `json:"account,omitempty"`
+	Timestamp time.Time `json:"ts"`
+	ChatJID   string    `json:"chat_jid"`
+	ChatName  string    `json:"chat_name"`
+	Action    string    `json:"action"` // join|leave|promote|demote
+	Member    string    `json:"member"`
+	Actor     *string   `json:"actor"`
+	Via       *string   `json:"via"`
 }
 
 // memberEvent renders an archived row as the envelope, so the webhook and
 // the catch-up API carry one shape.
-func memberEvent(e archive.GroupEvent) MemberEvent {
+func memberEvent(e archive.GroupEvent, account string) MemberEvent {
 	opt := func(s string) *string {
 		if s == "" {
 			return nil
@@ -115,13 +119,16 @@ func memberEvent(e archive.GroupEvent) MemberEvent {
 		return &s
 	}
 	return MemberEvent{
-		SchemaVersion: 1, ID: e.ID, Timestamp: e.Timestamp.UTC(), ChatJID: e.ChatJID, ChatName: e.ChatName,
+		SchemaVersion: 1, ID: e.ID, Account: account, Timestamp: e.Timestamp.UTC(), ChatJID: e.ChatJID, ChatName: e.ChatName,
 		Action: e.Action, Member: e.Member, Actor: opt(e.Actor), Via: opt(e.Via),
 	}
 }
 
 // MemberEvents records and publishes membership changes of tracked groups.
 type MemberEvents struct {
+	// Account is the account these changes are seen by ("" on a
+	// single-account server).
+	Account string
 	Archive *archive.Store
 	Dir     Directory
 	Hasher  MemberHasher
@@ -178,7 +185,7 @@ func (m *MemberEvents) OnGroupInfo(ctx context.Context, e *events.GroupInfo) {
 			m.Log.Info(yardlogs.EventWAGroupMember, slog.String(yardlogs.KeyMessage, "group member "+set.action),
 				slog.String(yardlogs.KeyChatJID, chat))
 			if m.Publish != nil {
-				m.Publish(memberEvent(ev))
+				m.Publish(memberEvent(ev, m.Account))
 			}
 		}
 	}

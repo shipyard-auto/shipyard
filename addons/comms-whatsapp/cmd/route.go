@@ -109,7 +109,8 @@ func resolveForRoute(ctx context.Context, e env, query string) (routeChat, error
 }
 
 func printRoutes(ctx context.Context, e env, cfg wa.Config, asJSON bool) error {
-	addr := wa.FairwayAddr(cfg.FairwayAddr, e.paths.FairwayDir)
+	inst, _ := loadInstallConfig(e)
+	addr := wa.FairwayAddr(inst.FairwayAddr, e.paths.FairwayDir)
 	if asJSON {
 		return writeJSON(e.stdout, struct {
 			wa.Routes
@@ -139,6 +140,14 @@ func printRoutes(ctx context.Context, e env, cfg wa.Config, asJSON bool) error {
 		fmt.Fprintf(tw, "(default)\t%s\t\n", cfg.Routes.Default)
 	}
 	return tw.Flush()
+}
+
+// saveInstallConfig writes the root config.json (api_addr, fairway_addr).
+func saveInstallConfig(e env, cfg wa.Config) error {
+	if err := e.paths.Ensure(); err != nil {
+		return err
+	}
+	return wa.SaveConfig(e.paths.InstallConfig, cfg)
 }
 
 func saveConfig(e env, cfg wa.Config) error {

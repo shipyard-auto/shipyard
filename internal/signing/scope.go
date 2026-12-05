@@ -34,7 +34,14 @@ func ValidateScope(s string) error {
 //     any grant of that name, whatever its resource: the service behind the
 //     route enforces the resource itself.
 //   - A required resource ("cron.run:backup") must match the grant's
-//     resource glob; a grant without a resource covers every resource.
+//     resource glob; a grant without a resource covers every flat resource.
+//   - A hierarchical resource, one with '/' ("whatsapp.read:n2/<chat>"), is
+//     covered only by a grant that spells the same hierarchy: as many
+//     segments, each matched by its own glob ("whatsapp.read:n2/*",
+//     "whatsapp.read:*/*"). A flat grant — no resource, or one without
+//     '/', such as "whatsapp.read" or "whatsapp.read:*" — never covers it,
+//     so adding a level to a service's resources grants nothing that the
+//     operator did not spell out.
 func Grants(grants []string, required string) bool {
 	rName, rRes, rHas := strings.Cut(required, ":")
 	for _, g := range grants {
@@ -42,11 +49,35 @@ func Grants(grants []string, required string) bool {
 		if !Glob(gName, rName) {
 			continue
 		}
-		if !rHas || !gHas || Glob(gRes, rRes) {
+		if !rHas {
+			return true
+		}
+		if strings.Contains(rRes, "/") {
+			if gHas && globSegments(gRes, rRes) {
+				return true
+			}
+			continue
+		}
+		if !gHas || (!strings.Contains(gRes, "/") && Glob(gRes, rRes)) {
 			return true
 		}
 	}
 	return false
+}
+
+// globSegments matches a '/'-separated resource segment by segment; '*'
+// never crosses a '/'.
+func globSegments(pattern, s string) bool {
+	ps, ss := strings.Split(pattern, "/"), strings.Split(s, "/")
+	if len(ps) != len(ss) {
+		return false
+	}
+	for i := range ps {
+		if !Glob(ps[i], ss[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // Glob matches s against pattern, where '*' matches any run of characters

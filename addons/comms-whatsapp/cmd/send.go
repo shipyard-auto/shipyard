@@ -151,7 +151,7 @@ func sendVia(ctx context.Context, e env, chatQuery string, req wa.SendRequest) (
 	}
 	req.Chat = chat.JID
 	var res wa.SendResult
-	if err := wa.CallRPC(ctx, e.paths.Socket, "send", req, &res); err != nil {
+	if err := daemonRPC(ctx, e, "send", req, &res); err != nil {
 		var re *wa.RPCError
 		if errors.As(err, &re) {
 			if se := re.SendError(); se != nil {
@@ -268,6 +268,15 @@ func runTool(ctx context.Context, e env, args []string) error {
 	raw, err := io.ReadAll(io.LimitReader(e.stdin, 1<<20))
 	if err != nil {
 		return writeJSON(e.stdout, envelope{Error: "read input: " + err.Error()})
+	}
+	// The input may name the account ({"account": "n2", …}); the flag or
+	// the default applies otherwise.
+	var acct struct {
+		Account string `json:"account"`
+	}
+	_ = decodeInput(raw, &acct)
+	if e, err = e.forAccount(acct.Account); err != nil {
+		return writeJSON(e.stdout, envelope{Error: err.Error(), Details: map[string]any{"code": string(wa.CodeUnknownAccount)}})
 	}
 	var out envelope
 	switch pos[0] {
@@ -450,8 +459,8 @@ func runToolsInstall(_ context.Context, e env, args []string) error {
 		return fmt.Errorf("usage: tools install [--dir D] [--force] (see '%s help tools')", progName())
 	}
 	if *dir == "" {
-		// e.paths.Dir is <shipyard home>/comms/whatsapp.
-		*dir = filepath.Join(filepath.Dir(filepath.Dir(e.paths.Dir)), "crew", "tools")
+		// e.paths.Home is <shipyard home>/comms/whatsapp.
+		*dir = filepath.Join(filepath.Dir(filepath.Dir(e.paths.Home)), "crew", "tools")
 	}
 	self, err := os.Executable()
 	if err != nil {

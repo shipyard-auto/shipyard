@@ -102,8 +102,8 @@ func TestRefreshCatalogReconcilesParticipation(t *testing.T) {
 }
 
 func TestSelfEventIDIsStable(t *testing.T) {
-	a := selfEventID(openGroup.String(), SelfJoined, ts)
-	if a != selfEventID(openGroup.String(), SelfJoined, ts) || a == selfEventID(openGroup.String(), SelfLeft, ts) {
+	a := selfEventID("", openGroup.String(), SelfJoined, ts)
+	if a != selfEventID("", openGroup.String(), SelfJoined, ts) || a == selfEventID("", openGroup.String(), SelfLeft, ts) {
 		t.Fatal("event ids must be stable per change and differ across changes")
 	}
 }

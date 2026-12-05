@@ -20,11 +20,14 @@ const (
 	StateTemporaryBan  State = "temporary_ban" // WhatsApp suspended the account for a while
 	StateStreamReplace State = "stream_replaced"
 	StateStopped       State = "stopped"
+	StateNotPaired     State = "not_paired" // the account has no linked device yet
 )
 
 // Status is run/status.json. The daemon rewrites it on every state change
 // and on a heartbeat; `status` reads it without talking to the daemon.
 type Status struct {
+	// AccountID is the account this status belongs to.
+	AccountID     string    `json:"account_id,omitempty"`
 	PID           int       `json:"pid"`
 	State         State     `json:"state"`
 	Since         time.Time `json:"since"`

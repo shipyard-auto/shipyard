@@ -331,8 +331,8 @@ func TestScopeGrants(t *testing.T) {
 			t.Errorf("signing.Grants(%v, %s) = %v", tc.scopes, tc.chat, got)
 		}
 	}
-	if !coversAll([]string{"whatsapp.read"}, ReadScopeName) || !coversAll([]string{"whatsapp.read:*"}, ReadScopeName) ||
-		coversAll([]string{"whatsapp.read:120363*"}, ReadScopeName) || coversAll([]string{"whatsapp.read"}, SendScopeName) {
+	if !coversAll([]string{"whatsapp.read"}, ReadScopeName, "", true) || !coversAll([]string{"whatsapp.read:*"}, ReadScopeName, "", true) ||
+		coversAll([]string{"whatsapp.read:120363*"}, ReadScopeName, "", true) || coversAll([]string{"whatsapp.read"}, SendScopeName, "", true) {
 		t.Fatal("coversAll")
 	}
 }
