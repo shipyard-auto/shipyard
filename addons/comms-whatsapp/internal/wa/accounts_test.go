@@ -312,11 +312,19 @@ func TestAPIMuxRoutesByAccountAndScope(t *testing.T) {
 		!strings.Contains(e.Error.Message, "whatsapp.read:n2/") {
 		t.Fatalf("cross-account chat: %d %v", code, e)
 	}
-	if code := m.f.call(t, APIMessagesPath, "c", "whatsapp.read", map[string]any{"account": "nope"}, &e); code != 404 || e.Error.Code != "unknown_account" {
+	if code := m.f.call(t, APIMessagesPath, "c", "whatsapp.read:*/*", map[string]any{"account": "nope"}, &e); code != 404 || e.Error.Code != "unknown_account" {
 		t.Fatalf("unknown account: %d %v", code, e)
 	}
-	if code := m.f.call(t, APIMessagesPath, "c", "whatsapp.read", map[string]any{"account": "off"}, &e); code != 503 || e.Error.Code != "not_connected" {
+	if code := m.f.call(t, APIMessagesPath, "c", "whatsapp.read:off/*", map[string]any{"account": "off"}, &e); code != 503 || e.Error.Code != "not_connected" {
 		t.Fatalf("offline account: %d %v", code, e)
+	}
+	// A client without any scope on an account learns nothing about it:
+	// neither that it exists nor its state.
+	for _, acct := range []string{"nope", "off"} {
+		if code := m.f.call(t, APIMessagesPath, "c", "whatsapp.read", map[string]any{"account": acct}, &e); code != 403 ||
+			strings.Contains(e.Error.Message, acct) {
+			t.Fatalf("%s via a flat scope: %d %v", acct, code, e)
+		}
 	}
 	if code := m.f.call(t, APISendPath, "c", "whatsapp.send", map[string]any{"account": "*"}, &e); code != 400 {
 		t.Fatalf("send to *: %d %v", code, e)

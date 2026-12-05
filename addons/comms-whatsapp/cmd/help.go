@@ -718,7 +718,7 @@ in fairway's routes.json (127.0.0.1:9876); override with
 Events for external systems:
 Every new message of a chat selected by 'publish' (own messages only with
 include-own) is POSTed to http://<fairway_addr>/_shipyard/v1/events as
-  {"id":"evt_wa_<msg id>", "topic":"whatsapp.message",
+  {"id":"evt_wa_<account>_<msg id>", "topic":"whatsapp.message",
    "scope":"whatsapp.read:<chat_jid>", "source":"comms-whatsapp",
    "occurred_at":"…", "data":<the envelope above>}
 Fairway forwards it, signed, to each subscription for the topic whose client

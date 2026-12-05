@@ -129,11 +129,37 @@ func (m *APIMux) route(w http.ResponseWriter, r *http.Request, c apiCaller, body
 	}
 	v, err := m.Accounts.view(id)
 	if err != nil {
+		// Whether an account exists, and its state, is only told to
+		// clients holding some scope that reaches it.
+		if !m.reaches(c, id) {
+			apiError(w, http.StatusForbidden, "forbidden", "this client holds no scope on that account")
+			return
+		}
 		writeAccountError(w, err)
 		return
 	}
 	c.Account, c.IsDefault = v.ID, v.IsDefault
 	v.Live.API.endpoint(path)(w, r, c, body)
+}
+
+// accountScopeNames are the scopes that act on one account's data.
+var accountScopeNames = []string{ReadScopeName, SendScopeName, MembersScopeName, JoinScopeName}
+
+// reaches reports whether the caller holds any account scope on id ("" =
+// the default account), so errors about it may name it.
+func (m *APIMux) reaches(c apiCaller, id string) bool {
+	isDefault := id == ""
+	for _, v := range m.Accounts.views() {
+		if v.IsDefault && (id == "" || v.ID == id) {
+			id, isDefault = v.ID, true
+		}
+	}
+	for _, name := range accountScopeNames {
+		if GrantsAnyOn(c.Scopes, name, id, isDefault) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeAccountError(w http.ResponseWriter, err error) {

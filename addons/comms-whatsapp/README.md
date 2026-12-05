@@ -164,7 +164,7 @@ chats to fairway's events API as a `whatsapp.message` event with
 fairway. `publish list` shows the selection. Fairway delivers it as a signed webhook
 only to subscribed clients holding that scope — e.g. a client granted
 `whatsapp.read:<group jid>` receives that group and nothing else. Event ids
-are stable per message (`evt_wa_<msg id>`) for deduplication.
+are stable per message (`evt_wa_<account>_<msg id>`) for deduplication.
 
 ## API for external systems
 

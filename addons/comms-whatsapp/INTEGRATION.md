@@ -183,7 +183,7 @@ headers it carries `X-Shipyard-Event-Id`, `X-Shipyard-Event-Topic` and
 
 ```json
 {
-  "id": "evt_wa_3EB05D6D9931CFE721994A",
+  "id": "evt_wa_default_3EB05D6D9931CFE721994A",
   "topic": "whatsapp.message",
   "scope": "whatsapp.read:120363408656714802@g.us",
   "source": "comms-whatsapp",
@@ -730,6 +730,12 @@ but is not connected: not paired, logged out, retrying).
 - `whatsapp.message` arrives once per account that publishes the chat, with
   different event ids. To keep one, dedupe by `chat_jid` plus the message
   `id`, which are the same in both.
+- Message event ids now carry the account: `evt_wa_<account>_<msg id>`
+  (`evt_wa_default_3EB0…` on an installation that never renamed its first
+  number), where versions before accounts sent `evt_wa_<msg id>`. Events
+  published before and after the upgrade are different messages, so dedupe
+  by id keeps working; just don't parse the message id out of the event id
+  (use `data.id`).
 - `whatsapp.group.members` arrives once per account with the **same** event
   id: dedupe by id, as §6.2 already asks, and you keep one.
 - Member hashes come from one installation key, so the same person has the
