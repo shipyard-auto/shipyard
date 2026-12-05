@@ -34,17 +34,23 @@ const (
 // when WhatsApp does not say how the account got in (and always for left
 // and removed).
 type SelfEvent struct {
-	SchemaVersion int       `json:"schema_version"`
-	ID            string    `json:"id"`
-	Timestamp     time.Time `json:"ts"`
-	ChatJID       string    `json:"chat_jid"`
-	ChatName      string    `json:"chat_name"`
-	Action        string    `json:"action"` // joined|left|removed|request_sent
-	Via           *string   `json:"via"`    // invite_link|added|null
+	SchemaVersion int    `json:"schema_version"`
+	ID            string `json:"id"`
+	// Account is the account whose participation changed (absent on a
+	// single-account server).
+	Account   string    `json:"account,omitempty"`
+	Timestamp time.Time `json:"ts"`
+	ChatJID   string    `json:"chat_jid"`
+	ChatName  string    `json:"chat_name"`
+	Action    string    `json:"action"` // joined|left|removed|request_sent
+	Via       *string   `json:"via"`    // invite_link|added|null
 }
 
 // SelfEvents records and publishes changes of the account's participation.
 type SelfEvents struct {
+	// Account is the account whose participation this is ("" on a
+	// single-account server).
+	Account string
 	Archive *archive.Store
 	// Publish sends one event to fairway; nil disables publishing (the
 	// catalog is still updated).
@@ -100,8 +106,8 @@ func (s *SelfEvents) emit(ctx context.Context, action, chatJID, name, via string
 		}
 	}
 	at = at.UTC().Truncate(time.Second)
-	ev := SelfEvent{SchemaVersion: 1, ID: selfEventID(chatJID, action, at), Timestamp: at, ChatJID: chatJID,
-		ChatName: name, Action: action}
+	ev := SelfEvent{SchemaVersion: 1, ID: selfEventID(s.Account, chatJID, action, at), Account: s.Account,
+		Timestamp: at, ChatJID: chatJID, ChatName: name, Action: action}
 	if via != "" {
 		ev.Via = &via
 	}
@@ -117,8 +123,13 @@ func (s *SelfEvents) archiveError(chatJID string, err error) {
 		slog.String(yardlogs.KeyChatJID, chatJID), slog.String(yardlogs.KeyError, err.Error()))
 }
 
-// selfEventID is stable for one change: a retried delivery keeps it.
-func selfEventID(chat, action string, at time.Time) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{chat, action, fmt.Sprint(at.Unix())}, "\x00")))
+// selfEventID is stable for one change: a retried delivery keeps it. Each
+// account's participation is its own event, so the account is part of it.
+func selfEventID(account, chat, action string, at time.Time) string {
+	parts := []string{chat, action, fmt.Sprint(at.Unix())}
+	if account != "" {
+		parts = append(parts, account)
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return "evt_wa_gs_" + hex.EncodeToString(sum[:12])
 }

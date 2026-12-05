@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -62,6 +63,7 @@ type deliveryJob struct {
 	body    []byte // marshalled payload
 	traceID string
 	chatJID string // for logs only
+	account string // for logs and per-account counters
 }
 
 // EventsPath is fairway's publish endpoint (loopback only).
@@ -73,9 +75,13 @@ const EventTopic = "whatsapp.message"
 // PublishedEvent is the envelope fairway's events API accepts. Scope
 // declares what a subscriber must hold to receive it: reading this chat.
 type PublishedEvent struct {
-	ID         string    `json:"id"`
-	Topic      string    `json:"topic"`
-	Scope      string    `json:"scope"`
+	ID    string `json:"id"`
+	Topic string `json:"topic"`
+	Scope string `json:"scope"`
+	// ScopeAny are alternatives to Scope (fairway delivers to clients
+	// holding either): the default account's events carry both the flat
+	// and the account-qualified form.
+	ScopeAny   []string  `json:"scope_any,omitempty"`
 	Source     string    `json:"source"`
 	OccurredAt time.Time `json:"occurred_at"`
 	Data       Event     `json:"data"`
@@ -83,6 +89,10 @@ type PublishedEvent struct {
 
 // ReadScope is the scope a client needs to receive a chat's messages.
 func ReadScope(chatJID string) string { return "whatsapp.read:" + chatJID }
+
+// MetaAccount is the Metadata key carrying the account a message belongs
+// to (absent on a single-account server).
+const MetaAccount = "account"
 
 // Deliverer posts events to fairway from one background worker, so the
 // WhatsApp event loop never waits on HTTP. A full queue drops the event
@@ -93,10 +103,16 @@ type Deliverer struct {
 	Log     *slog.Logger
 	Backoff []time.Duration
 	Sleep   func(ctx context.Context, d time.Duration) error
+	// IsDefault says whether an account is the installation's default,
+	// whose events also carry the flat scope. Nil treats every account as
+	// the default.
+	IsDefault func(account string) bool
 
 	queue     chan deliveryJob
 	delivered atomic.Int64
 	failed    atomic.Int64
+	mu        sync.Mutex
+	byAccount map[string]*[2]int64 // delivered, failed
 }
 
 // NewDeliverer returns a Deliverer with production defaults.
@@ -118,58 +134,66 @@ func (d *Deliverer) Enqueue(path string, ev Event) bool {
 	if err != nil {
 		return false
 	}
-	return d.enqueue(deliveryJob{path: path, body: body, traceID: ev.TraceID, chatJID: ev.Metadata["chat_jid"]})
+	return d.enqueue(deliveryJob{path: path, body: body, traceID: ev.TraceID, chatJID: ev.Metadata["chat_jid"],
+		account: ev.Metadata[MetaAccount]})
+}
+
+func (d *Deliverer) isDefault(account string) bool {
+	return d.IsDefault == nil || d.IsDefault(account)
 }
 
 // Publish sends ev to fairway's events API as a whatsapp.message event
 // scoped to its chat, so only clients allowed to read that chat get it.
-// The event id derives from the message id: a redelivered message keeps
-// its id and subscribers deduplicate it.
+// The event id derives from the account and the message id: a redelivered
+// message keeps its id and subscribers deduplicate it, while the copy of a
+// group message seen by two accounts is one event per account.
 func (d *Deliverer) Publish(ev Event) bool {
-	chat := ev.Metadata["chat_jid"]
+	chat, account := ev.Metadata["chat_jid"], ev.Metadata[MetaAccount]
+	scope, alt := eventScopes(ReadScopeName, account, d.isDefault(account), chat)
+	id := "evt_wa_" + ev.ID
+	if account != "" {
+		id = "evt_wa_" + account + "_" + ev.ID
+	}
 	body, err := json.Marshal(PublishedEvent{
-		ID: "evt_wa_" + ev.ID, Topic: EventTopic, Scope: ReadScope(chat), Source: "comms-whatsapp",
+		ID: id, Topic: EventTopic, Scope: scope, ScopeAny: alt, Source: "comms-whatsapp",
 		OccurredAt: ev.Timestamp, Data: ev,
 	})
 	if err != nil {
 		return false
 	}
-	return d.enqueue(deliveryJob{path: EventsPath, body: body, traceID: ev.TraceID, chatJID: chat})
+	return d.enqueue(deliveryJob{path: EventsPath, body: body, traceID: ev.TraceID, chatJID: chat, account: account})
 }
 
 // PublishMembers sends a membership change as a whatsapp.group.members
 // event scoped to its group's membership: whatsapp.read does not receive
-// it. The envelope id is the event id, so retries dedupe.
+// it. The envelope id is the event id, so retries dedupe; it leaves the
+// account out, so the same change seen by two accounts dedupes too.
 func (d *Deliverer) PublishMembers(ev MemberEvent) bool {
-	body, err := json.Marshal(struct {
-		ID         string      `json:"id"`
-		Topic      string      `json:"topic"`
-		Scope      string      `json:"scope"`
-		Source     string      `json:"source"`
-		OccurredAt time.Time   `json:"occurred_at"`
-		Data       MemberEvent `json:"data"`
-	}{ev.ID, MembersEventTopic, MembersScope(ev.ChatJID), "comms-whatsapp", ev.Timestamp, ev})
-	if err != nil {
-		return false
-	}
-	return d.enqueue(deliveryJob{path: EventsPath, body: body, traceID: newTraceID(), chatJID: ev.ChatJID})
+	scope, alt := eventScopes(MembersScopeName, ev.Account, d.isDefault(ev.Account), ev.ChatJID)
+	return d.publishData(ev.ID, MembersEventTopic, scope, alt, ev.Timestamp, ev, ev.ChatJID, ev.Account)
 }
 
 // PublishSelf sends a change of the account's own participation as a
 // whatsapp.group.self event scoped JoinScope(<group>).
 func (d *Deliverer) PublishSelf(ev SelfEvent) bool {
+	scope, alt := eventScopes(JoinScopeName, ev.Account, d.isDefault(ev.Account), ev.ChatJID)
+	return d.publishData(ev.ID, SelfEventTopic, scope, alt, ev.Timestamp, ev, ev.ChatJID, ev.Account)
+}
+
+func (d *Deliverer) publishData(id, topic, scope string, alt []string, at time.Time, data any, chat, account string) bool {
 	body, err := json.Marshal(struct {
 		ID         string    `json:"id"`
 		Topic      string    `json:"topic"`
 		Scope      string    `json:"scope"`
+		ScopeAny   []string  `json:"scope_any,omitempty"`
 		Source     string    `json:"source"`
 		OccurredAt time.Time `json:"occurred_at"`
-		Data       SelfEvent `json:"data"`
-	}{ev.ID, SelfEventTopic, JoinScope(ev.ChatJID), "comms-whatsapp", ev.Timestamp, ev})
+		Data       any       `json:"data"`
+	}{id, topic, scope, alt, "comms-whatsapp", at, data})
 	if err != nil {
 		return false
 	}
-	return d.enqueue(deliveryJob{path: EventsPath, body: body, traceID: newTraceID(), chatJID: ev.ChatJID})
+	return d.enqueue(deliveryJob{path: EventsPath, body: body, traceID: newTraceID(), chatJID: chat, account: account})
 }
 
 func (d *Deliverer) enqueue(job deliveryJob) bool {
@@ -177,10 +201,34 @@ func (d *Deliverer) enqueue(job deliveryJob) bool {
 	case d.queue <- job:
 		return true
 	default:
-		d.failed.Add(1)
+		d.count(job.account, false)
 		d.Log.Error(yardlogs.EventWADeliveryFailed, slog.String(yardlogs.KeyMessage, "delivery queue full; event dropped"),
-			slog.String(yardlogs.KeyChatJID, job.chatJID), slog.String(yardlogs.KeyRouteTarget, job.path))
+			slog.String(yardlogs.KeyChatJID, job.chatJID), slog.String(yardlogs.KeyRouteTarget, job.path),
+			slog.String(yardlogs.KeyAccount, job.account))
 		return false
+	}
+}
+
+func (d *Deliverer) count(account string, ok bool) {
+	if ok {
+		d.delivered.Add(1)
+	} else {
+		d.failed.Add(1)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.byAccount == nil {
+		d.byAccount = map[string]*[2]int64{}
+	}
+	c := d.byAccount[account]
+	if c == nil {
+		c = &[2]int64{}
+		d.byAccount[account] = c
+	}
+	if ok {
+		c[0]++
+	} else {
+		c[1]++
 	}
 }
 
@@ -188,6 +236,16 @@ func (d *Deliverer) enqueue(job deliveryJob) bool {
 // (dropped or out of retries) since start.
 func (d *Deliverer) Counts() (delivered, failed int64) {
 	return d.delivered.Load(), d.failed.Load()
+}
+
+// CountsFor is Counts for one account's events.
+func (d *Deliverer) CountsFor(account string) (delivered, failed int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if c := d.byAccount[account]; c != nil {
+		return c[0], c[1]
+	}
+	return 0, 0
 }
 
 // Run drains the queue until ctx is done. Events still queued at shutdown
@@ -199,13 +257,14 @@ func (d *Deliverer) Run(ctx context.Context) {
 			return
 		case job := <-d.queue:
 			if err := d.deliver(ctx, job); err != nil {
-				d.failed.Add(1)
+				d.count(job.account, false)
 				d.Log.Error(yardlogs.EventWADeliveryFailed, slog.String(yardlogs.KeyMessage, "event not delivered to fairway"),
 					slog.String(yardlogs.KeyChatJID, job.chatJID), slog.String(yardlogs.KeyRouteTarget, job.path),
-					slog.String(yardlogs.KeyTraceID, job.traceID), slog.String(yardlogs.KeyError, err.Error()))
+					slog.String(yardlogs.KeyTraceID, job.traceID), slog.String(yardlogs.KeyAccount, job.account),
+					slog.String(yardlogs.KeyError, err.Error()))
 				continue
 			}
-			d.delivered.Add(1)
+			d.count(job.account, true)
 		}
 	}
 }

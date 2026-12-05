@@ -40,6 +40,9 @@ type Directory interface {
 
 // Handler turns whatsmeow events into archive writes and status changes.
 type Handler struct {
+	// Account is the account whose events these are ("" on a
+	// single-account server); it is stamped on delivered messages.
+	Account string
 	Archive *archive.Store
 	Dir     Directory
 	Tracker *Tracker
@@ -353,6 +356,9 @@ func (h *Handler) route(ctx context.Context, e *events.Message, chat types.JID, 
 	pn, _ := h.Dir.Own()
 	ev := messageEvent(e.Info.ID, newTraceID(), sender.String(), senderName, pn.String(), chat.String(), chatName, kind,
 		e.Info.IsFromMe, content.Kind, content.Text, content.ReplyTo, e.Info.Timestamp, media)
+	if h.Account != "" {
+		ev.Metadata[MetaAccount] = h.Account
+	}
 	if path != "" {
 		h.Deliver(path, withMediaPath(ev, media))
 	}

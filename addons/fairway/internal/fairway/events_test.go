@@ -172,6 +172,44 @@ func TestEventsFanOutHonoursTopicAndEventScope(t *testing.T) {
 	}
 }
 
+// scope_any lets one event reach clients granted either form of a resource,
+// and hierarchical resources stay out of reach of flat grants.
+func TestEventsScopeAnyAndHierarchicalResources(t *testing.T) {
+	e := newEventsEnv(t, map[string][]string{
+		"legacy": {"events.subscribe:whatsapp.message", "whatsapp.read"},
+		"newer":  {"events.subscribe:whatsapp.message", "whatsapp.read:principal/*"},
+		"n2":     {"events.subscribe:whatsapp.message", "whatsapp.read:n2/*"},
+	})
+	recv := map[string]*receiver{}
+	for _, id := range []string{"legacy", "newer", "n2"} {
+		recv[id] = newReceiver(t, e.secretOf(id))
+		if _, err := e.disp.Subscribe(id, "whatsapp.message", recv[id].srv.URL+"/hook", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The default account's message: the old flat form and the new one.
+	out := e.publish(t, map[string]any{"topic": "whatsapp.message", "scope": "whatsapp.read:1@g.us",
+		"scope_any": []string{"whatsapp.read:principal/1@g.us"}, "data": "default"})
+	if out["_status"] != 202 || out["subscribers"] != float64(2) {
+		t.Fatalf("publish default=%v", out)
+	}
+	// Another account's message: only its hierarchical grant reaches it.
+	out = e.publish(t, map[string]any{"topic": "whatsapp.message", "scope": "whatsapp.read:n2/1@g.us", "data": "n2"})
+	if out["subscribers"] != float64(1) {
+		t.Fatalf("publish n2=%v", out)
+	}
+	waitFor(t, func() bool {
+		return len(recv["legacy"].got()) == 1 && len(recv["newer"].got()) == 1 && len(recv["n2"].got()) == 1
+	})
+	time.Sleep(50 * time.Millisecond)
+	if string(recv["n2"].got()[0].Data) != `"n2"` || string(recv["legacy"].got()[0].Data) != `"default"` {
+		t.Fatalf("legacy=%+v n2=%+v", recv["legacy"].got(), recv["n2"].got())
+	}
+	if out := e.publish(t, map[string]any{"topic": "x.y", "scope_any": []string{"bad scope"}}); out["_status"] != 400 {
+		t.Fatalf("invalid scope_any accepted: %v", out)
+	}
+}
+
 func TestEventsRetryTransientFailures(t *testing.T) {
 	e := newEventsEnv(t, map[string][]string{"promo": {"events.*"}})
 	r := newReceiver(t, e.secretOf("promo"))

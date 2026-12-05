@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/shipyard-auto/shipyard/addons/comms/internal/comms"
+	"github.com/shipyard-auto/shipyard/addons/comms/internal/comms/provider/whatsapp"
 )
 
 // runChannel dispatches `channel <subcommand>`. The first positional
@@ -59,6 +60,7 @@ func runChannelAdd(_ context.Context, args []string, stdout, stderr io.Writer) e
 	telegramToken := fs.String("telegram-token", "", "Telegram bot token (required when --type=telegram)")
 	telegramBotUsername := fs.String("telegram-bot-username", "", "Telegram bot username (optional, stored on the channel)")
 	whatsappSocket := fs.String("whatsapp-socket", "", "override the shipyard-comms-whatsapp daemon socket (optional; default <comms home>/whatsapp/run/wa.sock)")
+	account := fs.String("account", "", "WhatsApp account id to send from (--type=whatsapp; default: the daemon's default account)")
 	jsonOutput := fs.Bool("json", false, "emit the registered channel as JSON instead of human-readable text")
 
 	if err := fs.Parse(args); err != nil {
@@ -82,6 +84,9 @@ func runChannelAdd(_ context.Context, args []string, stdout, stderr io.Writer) e
 	var secretBytes []byte
 	switch ct {
 	case comms.ChannelTypeTelegram:
+		if *account != "" {
+			return errors.New("comms: --account applies to --type=whatsapp (a Telegram channel is one bot: add a channel per bot)")
+		}
 		if *telegramToken == "" {
 			return errors.New("comms: --telegram-token is required for --type=telegram")
 		}
@@ -96,8 +101,18 @@ func runChannelAdd(_ context.Context, args []string, stdout, stderr io.Writer) e
 	case comms.ChannelTypeWhatsApp:
 		// No credentials: the linked-device session belongs to the
 		// shipyard-comms-whatsapp daemon, paired with its own `pair`.
+		settings = map[string]any{}
 		if *whatsappSocket != "" {
-			settings = map[string]any{"socket": *whatsappSocket}
+			settings[whatsapp.SettingSocket] = *whatsappSocket
+		}
+		if *account != "" {
+			if err := whatsapp.ValidateAccount(*account); err != nil {
+				return err
+			}
+			settings[whatsapp.SettingAccount] = *account
+		}
+		if len(settings) == 0 {
+			settings = nil
 		}
 		secretBytes = []byte("{}")
 	default:

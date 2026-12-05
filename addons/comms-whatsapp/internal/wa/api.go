@@ -3,7 +3,6 @@ package wa
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -22,7 +21,6 @@ import (
 
 	"github.com/shipyard-auto/shipyard/addons/comms-whatsapp/internal/wa/archive"
 	yardlogs "github.com/shipyard-auto/shipyard/internal/logs"
-	"github.com/shipyard-auto/shipyard/internal/signing"
 )
 
 // The query API lets external systems read the archive through fairway:
@@ -83,6 +81,9 @@ const (
 
 // APIServer serves the query API.
 type APIServer struct {
+	// Account is the account this server answers for ("" on a
+	// single-account server); it is stamped on responses.
+	Account string
 	Archive *archive.Store
 	// Token returns the shared secret fairway sends as a bearer token.
 	Token func() (string, error)
@@ -101,83 +102,78 @@ type APIServer struct {
 	Membership *Membership
 }
 
-// Handler returns the HTTP handler.
+// Handler returns the HTTP handler for this one account (tools and tests;
+// the daemon serves every account through APIMux).
 func (s *APIServer) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc(APIMessagesPath, s.guard(s.messages))
-	mux.HandleFunc(APIChatsPath, s.guard(s.chats))
-	mux.HandleFunc(APISendPath, s.guardBody(s.send, apiMaxMediaBody))
-	mux.HandleFunc(APIUploadPath, s.guardBody(s.upload, apiMaxMediaBody))
-	mux.HandleFunc(APILimitsPath, s.guard(s.limits))
-	mux.HandleFunc(APIMediaPath, s.guard(s.media))
-	mux.HandleFunc(APIGroupInfoPath, s.guard(s.groupInfo))
-	mux.HandleFunc(APIGroupEventsPath, s.guard(s.groupEvents))
-	mux.HandleFunc(APIGroupInvitePath, s.guard(s.groupInvite))
-	mux.HandleFunc(APIGroupJoinPath, s.guard(s.groupJoin))
-	mux.HandleFunc(APIGroupLeavePath, s.guard(s.groupLeave))
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		apiError(w, http.StatusNotFound, "not_found", "unknown endpoint; use POST "+
-			strings.Join([]string{APIMessagesPath, APIChatsPath, APISendPath, APILimitsPath, APIMediaPath, APIUploadPath,
-				APIGroupInfoPath, APIGroupEventsPath, APIGroupInvitePath, APIGroupJoinPath, APIGroupLeavePath}, ", "))
-	})
-	return mux
+	return (&APIMux{Accounts: singleAccount{api: s}, Token: s.Token, Log: s.Log}).Handler()
 }
 
-// apiCaller is the client fairway authenticated.
+// endpoint returns the handler of one account endpoint.
+func (s *APIServer) endpoint(path string) apiHandler {
+	switch path {
+	case APIMessagesPath:
+		return s.messages
+	case APIChatsPath:
+		return s.chats
+	case APISendPath:
+		return s.send
+	case APIUploadPath:
+		return s.upload
+	case APILimitsPath:
+		return s.limits
+	case APIMediaPath:
+		return s.media
+	case APIGroupInfoPath:
+		return s.groupInfo
+	case APIGroupEventsPath:
+		return s.groupEvents
+	case APIGroupInvitePath:
+		return s.groupInvite
+	case APIGroupJoinPath:
+		return s.groupJoin
+	case APIGroupLeavePath:
+		return s.groupLeave
+	}
+	return nil
+}
+
+// reply writes v as the response, with the account stamped on it.
+func (s *APIServer) reply(w http.ResponseWriter, status int, v any) {
+	apiJSON(w, status, withAccount(v, s.Account))
+}
+
+// apiCaller is the client fairway authenticated, and the account its
+// request is about.
 type apiCaller struct {
 	ID     string
 	Scopes []string
+	// Account is the account the request acts on ("" for a single-account
+	// server), and IsDefault whether it is the installation's default, the
+	// only one flat grants reach.
+	Account   string
+	IsDefault bool
 }
 
 func (c apiCaller) can(scopeName, chatJID string) bool {
-	return signing.Grants(c.Scopes, scopeName+":"+chatJID)
+	return GrantsOn(c.Scopes, scopeName, c.Account, c.IsDefault, chatJID)
+}
+
+// wholeAccountHint names the grant covering every chat of the account.
+func (c apiCaller) wholeAccountHint(scopeName string) string {
+	if c.Account == "" || c.IsDefault {
+		return scopeName + " (no resource)"
+	}
+	return ChatScope(scopeName, c.Account, "*")
+}
+
+// scopeHint is the scope a refusal tells the client to ask for.
+func (c apiCaller) scopeHint(scopeName string) string {
+	return ChatScope(scopeName, c.Account, "<chat jid>")
 }
 
 func (c apiCaller) canRead(chatJID string) bool { return c.can(ReadScopeName, chatJID) }
 
 type apiHandler func(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte)
-
-// guard checks method, the fairway token and the forwarded identity.
-func (s *APIServer) guard(next apiHandler) http.HandlerFunc { return s.guardBody(next, apiMaxBody) }
-
-// guardBody is guard with a body size limit of its own.
-func (s *APIServer) guardBody(next apiHandler, maxBody int) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			apiError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST with a JSON body")
-			return
-		}
-		want, err := s.Token()
-		if err != nil || want == "" {
-			apiError(w, http.StatusServiceUnavailable, "unavailable", "API token missing; run 'api enable'")
-			return
-		}
-		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-			s.denied(r, "", "bad api token")
-			apiError(w, http.StatusUnauthorized, "unauthorized", "invalid API token: requests must come through the fairway route")
-			return
-		}
-		c := apiCaller{ID: r.Header.Get(headerClientID)}
-		for _, sc := range strings.Split(r.Header.Get(headerClientScopes), ",") {
-			if sc = strings.TrimSpace(sc); sc != "" {
-				c.Scopes = append(c.Scopes, sc)
-			}
-		}
-		if c.ID == "" {
-			s.denied(r, "", "no client identity")
-			apiError(w, http.StatusForbidden, "forbidden", "no client identity: the fairway route must use --auth signed")
-			return
-		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBody)+1))
-		if err != nil || len(body) > maxBody {
-			apiError(w, http.StatusBadRequest, "invalid", "unreadable or oversized body")
-			return
-		}
-		next(w, r, c, body)
-	}
-}
 
 // MessagesRequest is the body of POST /v1/messages.
 type MessagesRequest struct {
@@ -234,46 +230,58 @@ func (s *APIServer) messages(w http.ResponseWriter, r *http.Request, c apiCaller
 		q.Chat = chat.JID
 	}
 
-	resp := MessagesResponse{Messages: []Event{}}
-	self := ""
-	if s.Self != nil {
-		self = s.Self().String()
+	page, err := s.scanFeed(r.Context(), c, q, limit)
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "internal", "archive read failed")
+		return
 	}
-	cursor, scanned := after, 0
-scan:
-	for {
-		q.After, q.Limit = cursor, apiBatch
-		rows, err := s.Archive.Feed(r.Context(), q)
-		if err != nil {
-			apiError(w, http.StatusInternalServerError, "internal", "archive read failed")
-			s.Log.Error(yardlogs.EventWAArchiveError, slog.String(yardlogs.KeyMessage, "api feed read failed"), slog.String(yardlogs.KeyError, err.Error()))
-			return
-		}
-		for _, row := range rows {
-			if len(resp.Messages) == limit {
-				resp.HasMore = true
-				break scan
-			}
-			if scanned == apiMaxScan {
-				resp.HasMore = true
-				break scan
-			}
-			cursor, scanned = row.Seq, scanned+1
-			if c.canRead(row.ChatJID) {
-				resp.Messages = append(resp.Messages, archivedEvent(row, self))
-			}
-		}
-		if len(rows) < apiBatch {
-			break
-		}
-	}
-	if cursor > 0 {
-		resp.NextCursor = encodeCursor(cursor)
+	resp := MessagesResponse{Messages: page.items, HasMore: page.hasMore}
+	if page.cursor > 0 {
+		resp.NextCursor = encodeCursor(page.cursor)
 	}
 	s.Log.Info(yardlogs.EventWAAPIQuery, slog.String(yardlogs.KeyMessage, "api messages query"),
 		slog.String(yardlogs.KeyClientID, c.ID), slog.String(yardlogs.KeyChatJID, q.Chat),
 		slog.Int(yardlogs.KeyCount, len(resp.Messages)))
-	apiJSON(w, http.StatusOK, resp)
+	s.reply(w, http.StatusOK, resp)
+}
+
+// scanPage is one account's share of a page: the items, where the scan
+// stopped (skipped rows advance it too) and whether more rows remain.
+type scanPage[T any] struct {
+	items   []T
+	cursor  int64
+	hasMore bool
+}
+
+// scanFeed reads up to limit messages the client may read, after q.After.
+func (s *APIServer) scanFeed(ctx context.Context, c apiCaller, q archive.FeedQuery, limit int) (scanPage[Event], error) {
+	page := scanPage[Event]{items: []Event{}, cursor: q.After}
+	self := ""
+	if s.Self != nil {
+		self = s.Self().String()
+	}
+	scanned := 0
+	for {
+		q.After, q.Limit = page.cursor, apiBatch
+		rows, err := s.Archive.Feed(ctx, q)
+		if err != nil {
+			s.Log.Error(yardlogs.EventWAArchiveError, slog.String(yardlogs.KeyMessage, "api feed read failed"), slog.String(yardlogs.KeyError, err.Error()))
+			return page, err
+		}
+		for _, row := range rows {
+			if len(page.items) == limit || scanned == apiMaxScan {
+				page.hasMore = true
+				return page, nil
+			}
+			page.cursor, scanned = row.Seq, scanned+1
+			if c.canRead(row.ChatJID) {
+				page.items = append(page.items, archivedEvent(row, self, s.Account))
+			}
+		}
+		if len(rows) < apiBatch {
+			return page, nil
+		}
+	}
 }
 
 // ChatsRequest is the body of POST /v1/chats.
@@ -285,7 +293,7 @@ type ChatsRequest struct {
 
 // ChatsResponse lists the chats the client may read.
 type ChatsResponse struct {
-	Chats []archive.Chat `json:"chats"`
+	Chats []AccountChat `json:"chats"`
 }
 
 func (s *APIServer) chats(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte) {
@@ -300,20 +308,36 @@ func (s *APIServer) chats(w http.ResponseWriter, r *http.Request, c apiCaller, b
 		apiError(w, http.StatusBadRequest, "invalid", "kind must be dm, group or self")
 		return
 	}
-	all, err := s.Archive.ListChats(r.Context(), archive.ListFilter{Search: req.Search, WatchedOnly: req.WatchedOnly})
+	chats, err := s.listChats(r.Context(), c, req)
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, "internal", "archive read failed")
 		return
 	}
-	resp := ChatsResponse{Chats: []archive.Chat{}}
+	s.Log.Info(yardlogs.EventWAAPIQuery, slog.String(yardlogs.KeyMessage, "api chats query"),
+		slog.String(yardlogs.KeyClientID, c.ID), slog.Int(yardlogs.KeyCount, len(chats)))
+	s.reply(w, http.StatusOK, ChatsResponse{Chats: chats})
+}
+
+// listChats returns the chats of this account the client may read.
+func (s *APIServer) listChats(ctx context.Context, c apiCaller, req ChatsRequest) ([]AccountChat, error) {
+	all, err := s.Archive.ListChats(ctx, archive.ListFilter{Search: req.Search, WatchedOnly: req.WatchedOnly})
+	if err != nil {
+		return nil, err
+	}
+	out := []AccountChat{}
 	for _, ch := range all {
 		if (req.Kind == "" || string(ch.Kind) == req.Kind) && c.canRead(ch.JID) {
-			resp.Chats = append(resp.Chats, ch)
+			out = append(out, AccountChat{Account: s.Account, Chat: ch})
 		}
 	}
-	s.Log.Info(yardlogs.EventWAAPIQuery, slog.String(yardlogs.KeyMessage, "api chats query"),
-		slog.String(yardlogs.KeyClientID, c.ID), slog.Int(yardlogs.KeyCount, len(resp.Chats)))
-	apiJSON(w, http.StatusOK, resp)
+	return out, nil
+}
+
+// AccountChat is a chat with the account it belongs to: one group two
+// numbers are in is listed once per account.
+type AccountChat struct {
+	Account string `json:"account,omitempty"`
+	archive.Chat
 }
 
 // resolveFor finds the requested chat and checks the client holds
@@ -321,7 +345,7 @@ func (s *APIServer) chats(w http.ResponseWriter, r *http.Request, c apiCaller, b
 // yours" and "does not exist", so they cannot probe the catalog.
 func (s *APIServer) resolveFor(w http.ResponseWriter, r *http.Request, c apiCaller, query, scopeName string) (archive.Chat, bool) {
 	chat, err := ResolveChat(r.Context(), s.Archive, query)
-	everything := coversAll(c.Scopes, scopeName)
+	everything := coversAll(c.Scopes, scopeName, c.Account, c.IsDefault)
 	var amb *archive.AmbiguousError
 	switch {
 	case err == nil:
@@ -362,7 +386,7 @@ func (s *APIServer) resolveFor(w http.ResponseWriter, r *http.Request, c apiCall
 	if verb == "" {
 		verb = "read"
 	}
-	apiError(w, http.StatusForbidden, "forbidden", fmt.Sprintf("not allowed to %s %q: needs scope %s:<chat jid>", verb, query, scopeName))
+	apiError(w, http.StatusForbidden, "forbidden", fmt.Sprintf("not allowed to %s %q: needs scope %s", verb, query, c.scopeHint(scopeName)))
 	return chat, false
 }
 
@@ -425,7 +449,7 @@ func (s *APIServer) groupInfo(w http.ResponseWriter, r *http.Request, c apiCalle
 	}
 	s.Log.Info(yardlogs.EventWAAPIQuery, slog.String(yardlogs.KeyMessage, "api group info"),
 		slog.String(yardlogs.KeyClientID, c.ID), slog.String(yardlogs.KeyChatJID, chat.JID))
-	apiJSON(w, http.StatusOK, info)
+	s.reply(w, http.StatusOK, info)
 }
 
 // GroupEventsRequest is the body of POST /v1/groups/events. Cursor
@@ -476,38 +500,48 @@ func (s *APIServer) groupEvents(w http.ResponseWriter, r *http.Request, c apiCal
 		}
 		q.Chat = chat.JID
 	}
-	resp := GroupEventsResponse{Events: []MemberEvent{}}
-	cursor, scanned := after, 0
-scan:
-	for {
-		q.After, q.Limit = cursor, apiBatch
-		rows, err := s.Archive.GroupEvents(r.Context(), q)
-		if err != nil {
-			apiError(w, http.StatusInternalServerError, "internal", "archive read failed")
-			s.Log.Error(yardlogs.EventWAArchiveError, slog.String(yardlogs.KeyMessage, "api group events read failed"), slog.String(yardlogs.KeyError, err.Error()))
-			return
-		}
-		for _, row := range rows {
-			if len(resp.Events) == limit || scanned == apiMaxScan {
-				resp.HasMore = true
-				break scan
-			}
-			cursor, scanned = row.Seq, scanned+1
-			if c.can(MembersScopeName, row.ChatJID) {
-				resp.Events = append(resp.Events, memberEvent(row))
-			}
-		}
-		if len(rows) < apiBatch {
-			break
-		}
+	q.After = after
+	page, err := s.scanGroupEvents(r.Context(), c, q, limit)
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "internal", "archive read failed")
+		return
 	}
-	if cursor > 0 {
-		resp.NextCursor = encodeCursor(cursor)
+	resp := GroupEventsResponse{Events: page.items, HasMore: page.hasMore}
+	if page.cursor > 0 {
+		resp.NextCursor = encodeCursor(page.cursor)
 	}
 	s.Log.Info(yardlogs.EventWAAPIQuery, slog.String(yardlogs.KeyMessage, "api group events query"),
 		slog.String(yardlogs.KeyClientID, c.ID), slog.String(yardlogs.KeyChatJID, q.Chat),
 		slog.Int(yardlogs.KeyCount, len(resp.Events)))
-	apiJSON(w, http.StatusOK, resp)
+	s.reply(w, http.StatusOK, resp)
+}
+
+// scanGroupEvents reads up to limit membership events the client may see,
+// after q.After.
+func (s *APIServer) scanGroupEvents(ctx context.Context, c apiCaller, q archive.GroupEventQuery, limit int) (scanPage[MemberEvent], error) {
+	page := scanPage[MemberEvent]{items: []MemberEvent{}, cursor: q.After}
+	scanned := 0
+	for {
+		q.After, q.Limit = page.cursor, apiBatch
+		rows, err := s.Archive.GroupEvents(ctx, q)
+		if err != nil {
+			s.Log.Error(yardlogs.EventWAArchiveError, slog.String(yardlogs.KeyMessage, "api group events read failed"), slog.String(yardlogs.KeyError, err.Error()))
+			return page, err
+		}
+		for _, row := range rows {
+			if len(page.items) == limit || scanned == apiMaxScan {
+				page.hasMore = true
+				return page, nil
+			}
+			page.cursor, scanned = row.Seq, scanned+1
+			if c.can(MembersScopeName, row.ChatJID) {
+				page.items = append(page.items, memberEvent(row, s.Account))
+			}
+		}
+		if len(rows) < apiBatch {
+			return page, nil
+		}
+	}
 }
 
 // SendAPIRequest is the body of POST /v1/send.
@@ -555,7 +589,7 @@ func (s *APIServer) upload(w http.ResponseWriter, r *http.Request, c apiCaller, 
 		apiError(w, http.StatusServiceUnavailable, "unavailable", "sending is not available on this daemon")
 		return
 	}
-	if !signing.Grants(c.Scopes, SendScopeName) {
+	if !GrantsAnyOn(c.Scopes, SendScopeName, c.Account, c.IsDefault) {
 		s.denied(r, c.ID, "upload without "+SendScopeName)
 		apiError(w, http.StatusForbidden, "forbidden", "uploading needs scope "+SendScopeName)
 		return
@@ -582,7 +616,7 @@ func (s *APIServer) upload(w http.ResponseWriter, r *http.Request, c apiCaller, 
 	info, err := s.Uploads.Append(c.ID, req.UploadID, req.Offset, data, cfg.Media.SendMaxBytes)
 	switch {
 	case err == nil:
-		apiJSON(w, http.StatusOK, info)
+		s.reply(w, http.StatusOK, info)
 	case errors.Is(err, ErrUploadUnknown):
 		apiError(w, http.StatusNotFound, "unknown_upload", err.Error())
 	case errors.Is(err, ErrUploadOffset):
@@ -680,7 +714,7 @@ type LeaveAPIRequest struct {
 // canJoin: inspecting invites and joining need whatsapp.join on every
 // group (no resource, or '*'), since the group is unknown until joined. A
 // grant for some groups only allows leaving those.
-func (c apiCaller) canJoin() bool { return signing.Grants(c.Scopes, JoinScopeName+":*") }
+func (c apiCaller) canJoin() bool { return coversAll(c.Scopes, JoinScopeName, c.Account, c.IsDefault) }
 
 func (s *APIServer) membershipReady(w http.ResponseWriter) bool {
 	if s.Membership == nil {
@@ -697,7 +731,7 @@ func (s *APIServer) inviteBody(w http.ResponseWriter, r *http.Request, c apiCall
 	}
 	if !c.canJoin() {
 		s.denied(r, c.ID, "invite without "+JoinScopeName)
-		apiError(w, http.StatusForbidden, "forbidden", "inspecting invites and joining groups needs scope "+JoinScopeName+" (no resource)")
+		apiError(w, http.StatusForbidden, "forbidden", "inspecting invites and joining groups needs scope "+c.wholeAccountHint(JoinScopeName))
 		return req, false
 	}
 	if err := decodeBody(body, &req); err != nil {
@@ -720,7 +754,7 @@ func (s *APIServer) groupInvite(w http.ResponseWriter, r *http.Request, c apiCal
 	if !s.membershipError(w, err) {
 		return
 	}
-	apiJSON(w, http.StatusOK, info)
+	s.reply(w, http.StatusOK, info)
 }
 
 func (s *APIServer) groupJoin(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte) {
@@ -732,7 +766,7 @@ func (s *APIServer) groupJoin(w http.ResponseWriter, r *http.Request, c apiCalle
 	if !s.membershipError(w, err) {
 		return
 	}
-	apiJSON(w, http.StatusOK, res)
+	s.reply(w, http.StatusOK, res)
 }
 
 func (s *APIServer) groupLeave(w http.ResponseWriter, r *http.Request, c apiCaller, body []byte) {
@@ -756,7 +790,7 @@ func (s *APIServer) groupLeave(w http.ResponseWriter, r *http.Request, c apiCall
 	if !s.membershipError(w, err) {
 		return
 	}
-	apiJSON(w, http.StatusOK, res)
+	s.reply(w, http.StatusOK, res)
 }
 
 // membershipError writes err (if any) and reports whether the caller may
@@ -843,7 +877,7 @@ func (s *APIServer) send(w http.ResponseWriter, r *http.Request, c apiCaller, bo
 		apiJSON(w, status, b)
 		return
 	}
-	apiJSON(w, http.StatusOK, res)
+	s.reply(w, http.StatusOK, res)
 }
 
 // LimitsAPIRequest is the body of POST /v1/limits.
@@ -880,7 +914,7 @@ func (s *APIServer) limits(w http.ResponseWriter, r *http.Request, c apiCaller, 
 		apiError(w, http.StatusInternalServerError, "internal", "archive read failed")
 		return
 	}
-	apiJSON(w, http.StatusOK, rep)
+	s.reply(w, http.StatusOK, rep)
 }
 
 // MediaRequest is the body of POST /v1/media.
@@ -975,7 +1009,7 @@ func (s *APIServer) media(w http.ResponseWriter, r *http.Request, c apiCaller, b
 	s.Log.Info(yardlogs.EventWAAPIQuery, slog.String(yardlogs.KeyMessage, "api media read"),
 		slog.String(yardlogs.KeyClientID, c.ID), slog.String(yardlogs.KeyChatJID, chat.JID),
 		slog.Int64(yardlogs.KeySizeBytes, n))
-	apiJSON(w, http.StatusOK, MediaResponse{
+	s.reply(w, http.StatusOK, MediaResponse{
 		Chat: chat.JID, ID: req.ID, MimeType: m.MimeType, FileName: m.FileName, Size: size, SHA256: m.SHA256,
 		Offset: req.Offset, Length: n, EOF: req.Offset+n >= size, Data: data,
 	})
@@ -988,9 +1022,13 @@ func (s *APIServer) denied(r *http.Request, client, why string) {
 
 // archivedEvent renders an archived message as the same comms Message
 // envelope that routes and events carry, so consumers parse one shape.
-func archivedEvent(row archive.FeedRow, self string) Event {
-	return messageEvent(row.ID, "", row.SenderJID, row.SenderName, self, row.ChatJID, row.ChatName, row.ChatKind,
+func archivedEvent(row archive.FeedRow, self, account string) Event {
+	ev := messageEvent(row.ID, "", row.SenderJID, row.SenderName, self, row.ChatJID, row.ChatName, row.ChatKind,
 		row.FromMe, row.Kind, row.Text, row.ReplyTo, row.Timestamp, row.Media)
+	if account != "" {
+		ev.Metadata[MetaAccount] = account
+	}
+	return ev
 }
 
 // messageEvent builds the comms Message v1 envelope for a WhatsApp message.
@@ -1092,6 +1130,14 @@ func parseSince(s string, now time.Time) (time.Time, error) {
 func decodeBody(body []byte, v any) error {
 	if len(strings.TrimSpace(string(body))) == 0 {
 		return nil
+	}
+	// "account" is read by the mux, which already picked this server.
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(body, &obj) == nil {
+		if _, ok := obj["account"]; ok {
+			delete(obj, "account")
+			body, _ = json.Marshal(obj)
+		}
 	}
 	dec := json.NewDecoder(strings.NewReader(string(body)))
 	dec.DisallowUnknownFields()

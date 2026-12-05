@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"sync"
 	"syscall"
 	"time"
 
@@ -20,8 +19,13 @@ import (
 )
 
 // The daemon's control socket speaks JSON-RPC 2.0, one object per line —
-// the same framing as the crew and fairway sockets. Methods:
+// the same framing as the crew and fairway sockets. Every method takes an
+// optional "account" in its params (default: the default account), and
+// object results carry it back. Methods:
 //
+//	accounts → []AccountState
+//	reload → {ok}              (re-read accounts.json, restart stopped accounts)
+//	account_stop {account}     (disconnect one account until the next reload)
 //	status → Status
 //	send   SendRequest → SendResult
 //	limits {chat?} → LimitsReport
@@ -88,6 +92,7 @@ var sendCodeNumbers = map[SendCode]int{
 	CodeJoinFailed:     -32024,
 	CodeLeaveFailed:    -32025,
 	CodeFetchFailed:    -32026,
+	CodeUnknownAccount: -32027,
 }
 
 const (
@@ -100,8 +105,11 @@ const (
 	maxSocketPath = 103
 )
 
-// RPCServer serves the control socket.
+// RPCServer answers one account's methods on the control socket.
 type RPCServer struct {
+	// Account is the account it answers for ("" on a single-account
+	// server).
+	Account string
 	Outbox  *Outbox
 	Tracker *Tracker
 	Log     *slog.Logger
@@ -134,51 +142,10 @@ func ListenRPC(path string) (net.Listener, error) {
 	return ln, nil
 }
 
-// Serve accepts connections until ctx is done, then closes ln and every
-// open connection (an idle client must not hold shutdown hostage) and
-// waits for the handlers. A send in progress finishes even if its client
-// hangs up — requests run on the server's ctx, not the connection's — so a
-// message is never left sent but unrecorded because a caller went away.
+// Serve serves this one account on ln (tools and tests; the daemon serves
+// every account through RPCMux).
 func (s *RPCServer) Serve(ctx context.Context, ln net.Listener) {
-	var wg sync.WaitGroup
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			break
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.handleConn(ctx, conn)
-		}()
-	}
-	wg.Wait()
-}
-
-func (s *RPCServer) handleConn(ctx context.Context, conn net.Conn) {
-	defer func() { _ = conn.Close() }()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	sc := bufio.NewScanner(conn)
-	sc.Buffer(make([]byte, 64*1024), rpcMaxLine)
-	enc := json.NewEncoder(conn)
-	for sc.Scan() {
-		var req rpcRequest
-		resp := rpcResponse{JSONRPC: "2.0"}
-		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
-			resp.Error = &RPCError{Code: rpcParseError, Message: "parse error: " + err.Error()}
-		} else {
-			resp.ID = req.ID
-			resp.Result, resp.Error = s.dispatch(ctx, req)
-		}
-		if err := enc.Encode(resp); err != nil {
-			return
-		}
-	}
+	(&RPCMux{Accounts: singleAccount{rpc: s}, Log: s.Log}).Serve(ctx, ln)
 }
 
 func (s *RPCServer) dispatch(ctx context.Context, req rpcRequest) (any, *RPCError) {

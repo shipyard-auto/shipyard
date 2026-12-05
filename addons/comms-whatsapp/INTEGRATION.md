@@ -77,7 +77,10 @@ shipyard fairway client add promo-manager \
 ```
 
 **Scopes.** Each scope is `name:resource`, and `*` works as a glob. A scope
-without a resource covers every chat.
+without a resource covers every chat. On an installation with several
+numbers (accounts, §10) the resource names the account,
+`whatsapp.read:<account>/<chat jid>`; the forms below, without an account,
+cover the default account only.
 
 | Scope | Grants |
 |---|---|
@@ -180,7 +183,7 @@ headers it carries `X-Shipyard-Event-Id`, `X-Shipyard-Event-Topic` and
 
 ```json
 {
-  "id": "evt_wa_3EB05D6D9931CFE721994A",
+  "id": "evt_wa_default_3EB05D6D9931CFE721994A",
   "topic": "whatsapp.message",
   "scope": "whatsapp.read:120363408656714802@g.us",
   "source": "comms-whatsapp",
@@ -643,3 +646,101 @@ There are two error shapes.
 - [ ] Sending: an idempotency key per message and destination; honour `Retry-After`; check `/limits` before batches; never work around `not_allowed` or `groups_disabled`.
 - [ ] Membership (if used): only `whatsapp.members` on the group you post to, never `whatsapp.read`; dedupe events by id; catch up from a stored `/groups/events` cursor.
 - [ ] Monitor `shipyard fairway subscription list` (failures) and `shipyard comms whatsapp status`.
+
+## 10. Several numbers (accounts)
+
+One installation can run several paired numbers, called **accounts**, each
+with a short id chosen by the operator (`principal`, `n2`). Each account has
+its own session, archive, watched chats, allowlist, limits, pause and
+failures; the installation shares fairway, the routes, the API token, your
+client and its subscriptions, and the member-hash key. A client written for
+one number keeps working unchanged: everything that names no account goes to
+the **default** account.
+
+Operator:
+
+```bash
+shipyard comms whatsapp accounts                       # id, label, phone, state (* = default)
+shipyard comms whatsapp accounts rename default principal   # optional: name the first number
+shipyard comms whatsapp accounts add n2 --label "Número 2"
+shipyard comms whatsapp pair --account n2 --phone +5511988887777
+shipyard comms whatsapp --account n2 watch "Grupo #13" --ttl 7d
+shipyard comms whatsapp --account n2 config set allow-groups true
+shipyard comms whatsapp --account n2 allow "Grupo #13"
+shipyard fairway route add --from-file ~/.shipyard/comms/whatsapp/api-routes/accounts.json  # after 'api enable' again
+```
+
+Adding, pairing or removing an account never restarts the others, and one
+account logged out or banned leaves the others connected.
+
+**Scopes name the account.** `whatsapp.<name>:<account>/<chat jid>`, with a
+glob per segment:
+
+```bash
+shipyard fairway client scopes promo-manager \
+  --scope events.subscribe:whatsapp.message --scope events.subscribe:whatsapp.group.members \
+  --scope 'whatsapp.send:principal/120363111111111111@g.us' \
+  --scope 'whatsapp.send:n2/120363222222222222@g.us' \
+  --scope 'whatsapp.members:principal/*' --scope 'whatsapp.members:n2/*' \
+  --scope 'whatsapp.read:principal/120363333333333333@g.us' \
+  --scope whatsapp.accounts
+```
+
+A scope without an account (`whatsapp.read:<chat>`, `whatsapp.read:*`, plain
+`whatsapp.read`) covers the **default account only**, so no existing client
+reaches a new number until the operator grants it. `whatsapp.read:*/*` is
+every chat of every account. Fairway needs version 1.6+ for account scopes
+on events (older versions deliver the default account's events to old-form
+scopes only, and must not run with a second account).
+
+**Requests.** Add `"account"` to the body of any endpoint; without it, the
+default account answers. Responses carry `account` back.
+
+```json
+POST /api/whatsapp/send      {"account": "n2", "chat": "120363222222222222@g.us", "text": "…", "idempotency_key": "…"}
+POST /api/whatsapp/groups/info  {"account": "n2", "chat": "120363222222222222@g.us"}
+POST /api/whatsapp/groups/join  {"account": "n2", "invite": "https://chat.whatsapp.com/…"}
+```
+
+`/chats`, `/messages` and `/groups/events` also accept `"account": "*"`:
+every account the client holds grants on, items tagged with their account.
+A group two numbers are in appears once per account. A `*` page lists one
+account's items after another's, and its `next_cursor` holds a position per
+account: pass it back only to `*` queries (a single-account cursor is
+refused there, and vice versa). With `*`, `chat` must be a JID.
+
+```json
+POST /api/whatsapp/groups/events {"account": "*", "since": "7d"}
+→ {"events": [{"account": "principal", "id": "evt_wa_gm_…", …}, {"account": "n2", …}], "next_cursor": "…", "has_more": false}
+```
+
+`POST /api/whatsapp/accounts` (scope `whatsapp.accounts`) lists the accounts:
+`id`, `label`, `default`, `paired`, `phone`, `state`, `connected_since`,
+`last_message_at`, `detail`. Without `whatsapp.accounts` (on a route you
+scoped otherwise), only accounts the client holds grants on are listed,
+phone masked to its last 4 digits.
+
+New errors: `404 unknown_account`, `503 not_connected` (the account exists
+but is not connected: not paired, logged out, retrying).
+
+**Events.** Every event names its account: `data.metadata.account` on
+`whatsapp.message`, `data.account` on `whatsapp.group.members` and
+`whatsapp.group.self`. A group two of your numbers are in is seen by both:
+
+- `whatsapp.message` arrives once per account that publishes the chat, with
+  different event ids. To keep one, dedupe by `chat_jid` plus the message
+  `id`, which are the same in both.
+- Message event ids now carry the account: `evt_wa_<account>_<msg id>`
+  (`evt_wa_default_3EB0…` on an installation that never renamed its first
+  number), where versions before accounts sent `evt_wa_<msg id>`. Events
+  published before and after the upgrade are different messages, so dedupe
+  by id keeps working; just don't parse the message id out of the event id
+  (use `data.id`).
+- `whatsapp.group.members` arrives once per account with the **same** event
+  id: dedupe by id, as §6.2 already asks, and you keep one.
+- Member hashes come from one installation key, so the same person has the
+  same `member` on every account: someone leaving #12 (number 1) and joining
+  #13 (number 2) shows up as one hash in both. This relies on WhatsApp giving
+  both numbers the same identifier for the person (the LID, preferred, or the
+  phone number); it does for LID-addressed groups.
+

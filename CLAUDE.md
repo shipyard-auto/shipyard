@@ -45,7 +45,7 @@ Shipyard stores all state under `~/.shipyard/`:
 | `~/.shipyard/crew/` | Crew addon state and agent definitions |
 | `~/.shipyard/crew/tools/` | Reusable tool definitions for crew agents |
 | `~/.shipyard/comms/` | Comms channels and per-channel secrets |
-| `~/.shipyard/comms/whatsapp/` | WhatsApp session keys, archive (SQLite, TTL-bound), `media/` attachments of watched chats (deleted with their message), member events of tracked groups (hashed, `members.key` 0600), join request log (`joins` table), daemon status |
+| `~/.shipyard/comms/whatsapp/` | WhatsApp state. `accounts.json` lists the paired numbers (accounts); the first number lives at the root, others in `accounts/<id>/`, each with session keys, archive (SQLite, TTL-bound), `media/` attachments of watched chats (deleted with their message), member events of tracked groups (hashed), join request log (`joins` table), `config.json` and `run/status.json`. Shared at the root: `members.key` (0600), API token and routes, `run/wa.sock`, `run/daemon.lock` |
 
 ## Build and Test
 
@@ -438,7 +438,10 @@ sha256(body)`
   in `X-Shipyard-Client|Timestamp|Nonce|Signature`; ±5 min clock window,
   nonce replay cache, constant-time compare; unknown and mis-signed requests
   get identical answers. `TestKnownVector` pins a vector for other languages.
-- Scopes are opaque `<name>[:<resource>]` strings with `*` globs. Fairway only
+- Scopes are opaque `<name>[:<resource>]` strings with `*` globs. A
+  resource with `/` is hierarchical: only a grant with the same number of
+  segments covers it, glob per segment (`*` never crosses `/`); flat grants
+  (no resource, `:*`) never do. Fairway only
   checks the route's scope name (and resource, if the route pins one); it
   forwards the client's scopes to the service, which narrows by resource.
   **Never add domain flags (chats, jobs…) to fairway** — resources stay opaque.
@@ -469,7 +472,8 @@ shipyard fairway subscription list [--client c] | test <id> | rm <id>
   2s/10s/30s/2m/5m on network errors, 5xx, 408, 429); in-memory queue, so
   consumers recover through the producer's query API. Dedupe by event id.
 - https only, except http to loopback (`--allow-http` is admin-only).
-- Producers declare the scope an event needs (e.g. `whatsapp.read:<chat>`);
+- Producers declare the scope an event needs (e.g. `whatsapp.read:<chat>`),
+  plus optional alternatives in `scope_any` (holding any one is enough);
   fairway stays domain-agnostic. Deleting a client deletes its subscriptions.
 
 #### `shipyard fairway config`
@@ -643,6 +647,14 @@ by invite link: opt-in `allow-joins`, `limits.joins` 3/1d, `join-interval`
 10m, pause; states `joined|pending|already_member`; catalog updated from
 `events.JoinedGroup`/own leave; topic `whatsapp.group.self`; scope
 `whatsapp.join`, which never grants reads. No crew tool for joining, by design).
+Several numbers run in one installation as **accounts** (`accounts
+add|default|rename|label|remove`, `pair --account <id>`): one daemon, one
+connection per account, failures isolated; the global `--account` flag (CLI),
+`account` param (socket) or body field (API, `"*"` on chats/messages/
+groups/events) picks one, default = the default account. Scopes name it,
+`whatsapp.read:<account>/<chat>`; flat scopes cover the default account only.
+Channels bind one with `comms channel add --type whatsapp --account <id>`.
+Design: `docs/comms/whatsapp-design.md` §18; addon `help multi-account`.
 install/update/uninstall are handled by the core; everything else passes
 through to the addon, whose `help` is the full reference (written for agents):
 
@@ -651,6 +663,7 @@ shipyard comms whatsapp install
 shipyard comms whatsapp pair            # QR, or --phone for a code
 shipyard comms whatsapp help            # overview; help <command|topic>
 shipyard comms whatsapp send "Vini" --text "oi" --idempotency-key K
+shipyard comms whatsapp --account n2 status
 shipyard comms whatsapp group join https://chat.whatsapp.com/<code> --json
 ```
 

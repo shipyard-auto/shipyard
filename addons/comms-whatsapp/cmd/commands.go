@@ -22,6 +22,38 @@ func loadConfig(e env) (wa.Config, error) {
 	return wa.LoadConfig(e.paths.Config)
 }
 
+// loadInstallConfig reads the root config.json, whose api_addr and
+// fairway_addr apply to every account.
+func loadInstallConfig(e env) (wa.Config, error) {
+	return wa.LoadConfig(e.paths.InstallConfig)
+}
+
+// installKeys are config keys that belong to the installation, not to an
+// account: they are read from and written to the root config.json.
+var installKeys = map[string]bool{"api-addr": true, "fairway-addr": true}
+
+// daemonRPC calls the daemon on behalf of the command's account.
+func daemonRPC(ctx context.Context, e env, method string, params, out any) error {
+	return wa.CallAccountRPC(ctx, e.paths.Socket, e.account, method, params, out)
+}
+
+// notifyDaemon asks a running daemon to re-read accounts.json and restart
+// stopped accounts. A daemon that is down picks the change up on start.
+func notifyDaemon(ctx context.Context, e env) {
+	_ = wa.CallRPC(ctx, e.paths.Socket, "reload", nil, nil)
+}
+
+// holdAccount asks a running daemon to disconnect the account until the
+// next reload, so this process can take its session. It reports whether
+// a daemon answered.
+func holdAccount(ctx context.Context, e env) (bool, error) {
+	err := wa.CallRPC(ctx, e.paths.Socket, "account_stop", map[string]string{"account": e.account}, nil)
+	if errors.Is(err, wa.ErrDaemonNotRunning) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // logger writes to ~/.shipyard/logs/comms/. withStderr also mirrors
 // warnings to stderr, where the service manager's journal picks them up.
 func logger(withStderr bool) (*slog.Logger, func()) {
@@ -57,6 +89,12 @@ func runPair(ctx context.Context, e env, args []string) error {
 	}
 	log, done := logger(false)
 	defer done()
+	if *force {
+		if _, err := holdAccount(ctx, e); err != nil {
+			return err
+		}
+	}
+	defer notifyDaemon(context.WithoutCancel(ctx), e)
 	err = wa.Pair(ctx, wa.PairOptions{
 		Paths: e.paths, Config: cfg, Phone: *phone, Force: *force, Out: e.stdout, Log: log,
 	})
@@ -73,13 +111,9 @@ func runServe(ctx context.Context, e env, args []string) error {
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(e)
-	if err != nil {
-		return &wa.ExitError{Code: wa.ExitRuntime, Err: err}
-	}
 	log, done := logger(true)
 	defer done()
-	return wa.Serve(ctx, wa.ServeOptions{Paths: e.paths, Config: cfg, Log: log})
+	return wa.Serve(ctx, wa.ServeOptions{Home: e.paths.Home, Log: log})
 }
 
 // ── status ───────────────────────────────────────────────────────────────
@@ -90,27 +124,74 @@ func runStatus(ctx context.Context, e env, args []string) error {
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
-	cfg, err := loadConfig(e)
+	reg, err := wa.LoadRegistry(e.paths.Home)
 	if err != nil {
 		return err
+	}
+	// One account: the one named, or the only one. Several: every one,
+	// default first marked.
+	accounts := reg.Accounts
+	if e.explicitAccount != "" || len(accounts) <= 1 {
+		a, _ := reg.Find(e.account)
+		accounts = []wa.Account{a}
 	}
 	now := time.Now()
-	r, err := wa.BuildReport(ctx, e.paths, cfg, now)
-	if err != nil {
-		return err
+	reports := make([]wa.Report, 0, len(accounts))
+	for _, a := range accounts {
+		ae := e
+		ae.account, ae.paths = a.ID, a.Paths(e.paths.Home)
+		r, err := accountReport(ctx, ae, now)
+		if err != nil {
+			return err
+		}
+		r.Default, r.Label = a.ID == reg.Default, a.Label
+		reports = append(reports, r)
 	}
 	if *asJSON {
-		return writeJSON(e.stdout, r)
+		if len(reports) == 1 {
+			return writeJSON(e.stdout, reports[0])
+		}
+		return writeJSON(e.stdout, reports)
 	}
-	printReport(e.stdout, r, now)
+	for i, r := range reports {
+		if len(reports) > 1 {
+			if i > 0 {
+				fmt.Fprintln(e.stdout)
+			}
+			title := "── " + r.AccountID
+			if r.Label != "" {
+				title += " (" + r.Label + ")"
+			}
+			if r.Default {
+				title += " · default"
+			}
+			fmt.Fprintln(e.stdout, title)
+		}
+		printReport(e.stdout, r, now)
+	}
 	return nil
+}
+
+func accountReport(ctx context.Context, e env, now time.Time) (wa.Report, error) {
+	cfg, err := loadConfig(e)
+	if err != nil {
+		return wa.Report{}, err
+	}
+	if inst, err := loadInstallConfig(e); err == nil {
+		cfg.APIAddr, cfg.FairwayAddr = inst.APIAddr, inst.FairwayAddr
+	}
+	return wa.BuildReport(ctx, e.paths, cfg, now)
 }
 
 func printReport(w io.Writer, r wa.Report, now time.Time) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	defer func() { _ = tw.Flush() }()
 
-	paired := "no — run 'shipyard-comms-whatsapp pair'"
+	paired := "no — run '" + progName() + " pair"
+	if r.AccountID != "" && r.AccountID != wa.DefaultAccountID {
+		paired += " --account " + r.AccountID
+	}
+	paired += "'"
 	if r.Paired {
 		paired = "yes, +" + r.Account
 		if r.PushName != "" {
@@ -421,6 +502,10 @@ func runLogout(ctx context.Context, e env, args []string) error {
 	}
 	log, done := logger(false)
 	defer done()
+	if _, err := holdAccount(ctx, e); err != nil {
+		return err
+	}
+	defer notifyDaemon(context.WithoutCancel(ctx), e)
 	if err := wa.Logout(ctx, wa.LogoutOptions{Paths: e.paths, Config: cfg, Log: log, Local: *local}); err != nil {
 		return err
 	}
@@ -439,17 +524,28 @@ func runConfig(_ context.Context, e env, args []string) error {
 	if err != nil {
 		return err
 	}
+	inst, err := loadInstallConfig(e)
+	if err != nil {
+		return err
+	}
+	// api_addr and fairway_addr are the installation's, whichever account
+	// is shown.
+	cfg.APIAddr, cfg.FairwayAddr = inst.APIAddr, inst.FairwayAddr
 	switch {
 	case len(args) == 0 || (len(args) == 1 && args[0] == "show"):
 		return writeJSON(e.stdout, cfg)
 	case len(args) == 3 && args[0] == "set":
+		path := e.paths.Config
+		if installKeys[args[1]] {
+			cfg, path = inst, e.paths.InstallConfig
+		}
 		if err := cfg.Set(args[1], args[2]); err != nil {
 			return err
 		}
 		if err := e.paths.Ensure(); err != nil {
 			return err
 		}
-		if err := wa.SaveConfig(e.paths.Config, cfg); err != nil {
+		if err := wa.SaveConfig(path, cfg); err != nil {
 			return err
 		}
 		fmt.Fprintf(e.stdout, "%s = %s\n", args[1], args[2])

@@ -124,6 +124,34 @@ func TestScopes(t *testing.T) {
 	}
 }
 
+// Hierarchical resources are covered only by grants that spell the
+// hierarchy: a flat grant, however broad, never reaches them.
+func TestScopesHierarchical(t *testing.T) {
+	cases := []struct {
+		grant, required string
+		want            bool
+	}{
+		{"whatsapp.read", "whatsapp.read:n2/1@g.us", false},
+		{"whatsapp.read:*", "whatsapp.read:n2/1@g.us", false},
+		{"whatsapp.read:*@g.us", "whatsapp.read:n2/1@g.us", false},
+		{"whatsapp.read:n2/*", "whatsapp.read:n2/1@g.us", true},
+		{"whatsapp.read:*/*", "whatsapp.read:n2/1@g.us", true},
+		{"whatsapp.read:*/1@g.us", "whatsapp.read:n2/1@g.us", true},
+		{"whatsapp.read:principal/*", "whatsapp.read:n2/1@g.us", false},
+		{"whatsapp.read:*", "whatsapp.read:a/b/c", false},
+		{"whatsapp.read:*/*", "whatsapp.read:a/b/c", false},   // '*' never crosses '/'
+		{"whatsapp.read:n2/*", "whatsapp.read:1@g.us", false}, // hierarchical grant, flat resource
+		{"whatsapp.read:n2/*", "whatsapp.read", true},         // resource left to the service
+		{"*", "whatsapp.read:n2/1@g.us", false},
+		{"*:*/*", "whatsapp.read:n2/1@g.us", true},
+	}
+	for _, c := range cases {
+		if got := Grants([]string{c.grant}, c.required); got != c.want {
+			t.Errorf("Grants([%q], %q)=%v want %v", c.grant, c.required, got, c.want)
+		}
+	}
+}
+
 func TestGlob(t *testing.T) {
 	cases := []struct {
 		p, s string

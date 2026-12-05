@@ -47,6 +47,38 @@ var groups = []string{"Setup", "Daemon", "Archive", "Receiving", "Groups", "Send
 
 var cmdDocs = []cmdDoc{
 	{
+		name: "accounts", group: "Setup",
+		usage:   "accounts [list] [--json] | add <id> [--label L] | default <id> | rename <id> <new-id> | label <id> <label> | remove <id> [--purge]",
+		summary: "list, add and remove the numbers (accounts) of this installation",
+		details: `One installation runs several paired numbers side by side, each an account
+with its own id (a lower-case letter, then up to 15 letters or digits:
+principal, n2). Every other command acts on one account: the one named with
+the global --account flag, or the default account. See 'help multi-account' for
+what each account keeps to itself and what the installation shares.
+
+  list      id, label, phone, connection state and last message of each
+            account (* marks the default). Reads files; works with the daemon
+            down. --json emits the same as an array.
+  add       registers an empty account (directory accounts/<id>). Pair it
+            next with 'pair --account <id>'; the running daemon picks it up
+            without a restart.
+  default   the account used when none is named. Scopes without an account
+            (whatsapp.read:<chat>) follow the default, so changing it changes
+            what those clients reach.
+  rename    changes the id; files stay where they are.
+  label     a free display name ("Número 2").
+  remove    disconnects the account and unregisters it, leaving its files
+            (add it again with the same id to reuse them). --purge also
+            unlinks the device from the phone and deletes its session,
+            archive and media. The default account can only be removed last.
+
+Adding, pairing or removing one account never restarts the others.
+The number paired before accounts existed is the account "default", kept in
+the addon root; rename it ('accounts rename default principal') if you like.`,
+		examples: []string{"accounts", "accounts add n2 --label \"Número 2\"", "pair --account n2 --phone +5511988887777",
+			"accounts default principal", "accounts rename default principal", "accounts remove n2 --purge", "--account n2 status"},
+	},
+	{
 		name: "pair", group: "Setup",
 		usage:   "pair [--phone +5511999999999] [--force]",
 		summary: "link this machine to a WhatsApp account as a companion device",
@@ -59,8 +91,10 @@ printed instead, to type on the phone under "Link with phone number instead"
 After linking it stays connected ~45s to catalogue chat names (contacts,
 groups, initial history sync) and then exits. Nothing is archived yet: watch
 chats afterwards. Must not run while the daemon runs (both need the session
-lock). Fails if a session exists unless --force, which discards the local keys;
-the old device must then be removed on the phone by hand.
+lock); with several accounts, pair each with --account <id>, and the running
+daemon starts it once linked. Fails if a session exists unless --force, which
+discards the local keys (the daemon lets go of that account first); the old
+device must then be removed on the phone by hand.
 
 Pairing by passkey is not supported; if WhatsApp asks for it, pair by QR.`,
 		examples: []string{"pair", "pair --phone +55 11 99999-9999"},
@@ -72,7 +106,8 @@ Pairing by passkey is not supported; if WhatsApp asks for it, pair by QR.`,
 		details: `Tells WhatsApp to remove this linked device, then deletes session.db. The
 archive (archive.db) is kept and still expires by TTL. --local skips telling
 WhatsApp (for offline machines): only the local keys go, and the device must
-be removed on the phone. Must not run while the daemon runs.`,
+be removed on the phone. With the daemon running, it disconnects only this
+account first; the others stay connected.`,
 		examples: []string{"logout", "logout --local"},
 	},
 	{
@@ -117,14 +152,20 @@ Pausing is not a key: use pause / resume.`,
 		name: "serve", group: "Daemon",
 		usage:   "serve",
 		summary: "run the daemon (normally under shipyard service, not by hand)",
-		details: `Runs the long-lived daemon: holds the WhatsApp connection (a single WebSocket
-with keepalive pings; no polling), archives messages of watched chats, records
-per-chat activity, prunes expired messages hourly, writes run/status.json every
-30s and serves the control socket run/wa.sock — the only way to send.
+		details: `Runs the long-lived daemon for every account: holds one WhatsApp connection
+per paired account (a WebSocket with keepalive pings; no polling), archives
+messages of watched chats, records per-chat activity, prunes expired messages
+hourly, writes each account's status.json every 30s and serves the shared
+control socket run/wa.sock — the only way to send — and the query API.
 
-Exit codes: 0 clean stop, 10 already running, 20 not paired, 30 runtime error
-(including another client taking over the session), 40 logged out by the phone
-(pair again). Run it under the service manager with auto-restart.`,
+Each account fails and recovers on its own: a logout, a ban or another client
+taking over one session leaves the others connected. A logged-out account
+waits for a new pairing; other failures retry with backoff (15s up to 10m).
+Accounts added, paired or removed are picked up within seconds, no restart.
+With no paired account the daemon waits for one.
+
+Exit codes: 0 clean stop, 10 another daemon already runs, 30 runtime error.
+Run it under the service manager with auto-restart.`,
 		examples: []string{
 			"serve",
 			`shipyard service add --name whatsapp --auto-restart --command "$(command -v shipyard-comms-whatsapp) serve"`,
@@ -139,8 +180,12 @@ never creates files. Reports: paired account, whether the daemon is running and
 connected (a stale heartbeat counts as not running), archive counts, default
 TTL, allowlisted chats, sends in the last hour and whether sending is paused.
 A daemon state of temporary_ban means WhatsApp suspended the account: stop all
-automation.`,
-		examples: []string{"status", "status --json"},
+automation.
+
+With several accounts and no --account, every account is shown, one block
+each (--json: an array of reports). In JSON, account_id is the account and
+account its phone number (kept for scripts that predate accounts).`,
+		examples: []string{"status", "status --json", "--account n2 status"},
 	},
 	{
 		name: "chats", group: "Archive",
@@ -563,6 +608,38 @@ and outputs.`,
 type topicDoc struct{ name, summary, body string }
 
 var topics = []topicDoc{
+	{"multi-account", "several numbers in one installation: isolation, scopes, events", `An account is one paired number. Each keeps to itself: its session and lock,
+archive and media, watched chats and TTLs, allowlist, allow-groups,
+allow-joins, pause, send limits and their usage, routes and publish list,
+connection state and failures (accounts/<id>/, or the addon root for the
+number paired before accounts existed). The installation shares: the daemon,
+the control socket, the query API and its token, fairway delivery, and
+members.key, so one member hashes the same on every account.
+
+Picking an account
+  CLI       --account <id> before or after the command; none = the default.
+  socket    "account" in every method's params; results carry it back.
+            accounts lists them, reload re-reads accounts.json.
+  API       "account" in the body; none = the default. Responses and list
+            items carry it. chats, messages and groups/events also take
+            "account": "*" for every account the client may see (cursors of
+            such a query only work with "*").
+  comms     'shipyard comms channel add --type whatsapp --account <id>'.
+
+Scopes name the account in the resource: whatsapp.read:<account>/<chat>,
+with globs per segment (whatsapp.send:n2/*, whatsapp.members:*/*). A scope
+without an account (whatsapp.read:<chat>, whatsapp.read:*, whatsapp.read)
+covers the default account only, so a client granted before accounts existed
+reaches no other number. whatsapp.accounts lets a client list the accounts
+with full phone numbers (POST /v1/accounts).
+
+Events carry the account: data.metadata.account on whatsapp.message,
+data.account on whatsapp.group.members and whatsapp.group.self, and the
+scope in the account-qualified form (the default account's events also keep
+the flat one). A group two accounts are in is seen twice: one
+whatsapp.message per account (event ids differ; deduplicate by chat_jid plus
+message id if you want one), and one whatsapp.group.members per account with
+the same event id (deduplicating by id keeps one).`},
 	{"sending", "the send policy, refusal codes and how to send safely", `Only the running daemon sends. send, the wa_send tool and 'shipyard comms send
 --channel <whatsapp>' are thin clients of its control socket (run/wa.sock);
 one place applies every check, whoever asks — a person, a crew tool, or an
@@ -641,7 +718,7 @@ in fairway's routes.json (127.0.0.1:9876); override with
 Events for external systems:
 Every new message of a chat selected by 'publish' (own messages only with
 include-own) is POSTed to http://<fairway_addr>/_shipyard/v1/events as
-  {"id":"evt_wa_<msg id>", "topic":"whatsapp.message",
+  {"id":"evt_wa_<account>_<msg id>", "topic":"whatsapp.message",
    "scope":"whatsapp.read:<chat_jid>", "source":"comms-whatsapp",
    "occurred_at":"…", "data":<the envelope above>}
 Fairway forwards it, signed, to each subscription for the topic whose client
@@ -693,8 +770,12 @@ Agents that send should also set 'builtin_tools: []' in agent.yaml (crew ≥
 0.7.0) so the policy-checked tool is their only way out. The daemon enforces
 the policy either way.`},
 	{"files", "what is stored where, and what is never stored", `All state lives in $SHIPYARD_HOME/comms/whatsapp (default ~/.shipyard/comms/
-whatsapp), mode 0700:
+whatsapp), mode 0700. The first account's files are at the root; each other
+account has the same set under accounts/<id>/ (see 'help multi-account').
+accounts.json, members.key, api.token, api-routes/, uploads/, run/wa.sock and
+run/daemon.lock are the installation's, at the root only:
 
+  accounts.json     the accounts (id, label, directory) and the default
   config.json       settings (see 'help config')
   session.db        the linked device's keys — whoever has this file can act
                     as the device; protect it like a password
@@ -782,10 +863,11 @@ Web), keeps a local, TTL-bound archive of the chats you choose to watch, and
 sends text messages only through a daemon that enforces an allowlist, a
 prior-conversation rule and rate limits. Part of the Shipyard comms family.
 
-Usage: %s <command> [flags]
+Usage: %s [--account <id>] <command> [flags]
        %s help <command|topic>     (or <command> --help)
 
 Concepts
+  account     one paired number; --account <id> picks it (default: the default)
   catalog     every known chat: contacts, groups, the self chat
   watch       archive a chat's messages from now on; TTL deletes them later
   daemon      'serve' holds the connection; required for sending

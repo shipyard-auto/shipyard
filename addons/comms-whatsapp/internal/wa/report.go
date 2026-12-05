@@ -13,20 +13,25 @@ import (
 
 // Report is what `status` prints.
 type Report struct {
-	Paired   bool           `json:"paired"`
-	Account  string         `json:"account,omitempty"`
-	PushName string         `json:"push_name,omitempty"`
-	Running  bool           `json:"running"`
-	Daemon   *Status        `json:"daemon,omitempty"` // last status.json, even if stale
-	Archive  archive.Counts `json:"archive"`
-	Config   Config         `json:"config"`
+	// AccountID is the account reported on; Account, kept for scripts
+	// written before accounts, is its phone number.
+	AccountID string         `json:"account_id,omitempty"`
+	Default   bool           `json:"default,omitempty"`
+	Label     string         `json:"label,omitempty"`
+	Paired    bool           `json:"paired"`
+	Account   string         `json:"account,omitempty"`
+	PushName  string         `json:"push_name,omitempty"`
+	Running   bool           `json:"running"`
+	Daemon    *Status        `json:"daemon,omitempty"` // last status.json, even if stale
+	Archive   archive.Counts `json:"archive"`
+	Config    Config         `json:"config"`
 }
 
 // BuildReport gathers status without touching the daemon: status.json for
 // the daemon, session.db for the pairing, archive.db for the counts. It
 // never creates files that do not exist yet.
 func BuildReport(ctx context.Context, p Paths, cfg Config, now time.Time) (Report, error) {
-	r := Report{Config: cfg}
+	r := Report{Config: cfg, AccountID: p.Account}
 
 	st, ok, err := ReadStatus(p.Status)
 	if err != nil {

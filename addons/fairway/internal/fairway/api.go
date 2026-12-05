@@ -61,6 +61,16 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if len(ev.ScopeAny) > 8 {
+		apiError(w, http.StatusBadRequest, "scope_any: at most 8 alternatives")
+		return
+	}
+	for _, alt := range ev.ScopeAny {
+		if err := signing.ValidateScope(alt); err != nil {
+			apiError(w, http.StatusBadRequest, "scope_any: "+err.Error())
+			return
+		}
+	}
 	if len(ev.Data) == 0 {
 		ev.Data = json.RawMessage("null")
 	}

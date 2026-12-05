@@ -95,6 +95,8 @@ const (
 	EventWAGroupJoin        = "wa_group_join"
 	EventWAGroupLeave       = "wa_group_leave"
 	EventWAGroupSelf        = "wa_group_self"
+	EventWAAccountStarted   = "wa_account_started"
+	EventWAAccountStopped   = "wa_account_stopped"
 
 	// Fairway events and webhooks.
 	EventEventPublished = "event_published"
@@ -156,6 +158,9 @@ const (
 	// KeyState is the outcome of a stateful operation (e.g. a group join:
 	// joined, pending, already_member).
 	KeyState = "state"
+	// KeyAccount names the WhatsApp account (paired number) a line is
+	// about, by its id ("principal", "n2"), never by phone number.
+	KeyAccount = "account"
 	// KeyCaller says who asked: cli (local socket) or api.
 	KeyCaller = "caller"
 
